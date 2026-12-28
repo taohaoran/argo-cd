@@ -1,5 +1,37 @@
 package controller
 
+// 【文件导读】
+// 1）定位：本文件是 Argo CD 3.8.0 Application Controller 的总控入口，对应学习阶段 3B
+//    （Application Controller 总控：工作队列、调谐循环与操作处理），同时贯穿两条核心主链路：
+//    主链路 A（Refresh/Status 调谐队列：appRefreshQueue -> processAppRefreshQueueItem ->
+//    对比 Git 期望态与集群实际态 -> 回写 Application.status -> autoSync 判定）；
+//    主链路 B（Operation Sync 队列：appOperationQueue -> processAppOperationQueueItem ->
+//    processRequestedAppOperation -> 执行 Sync/Delete 操作并持久化 OperationState）。
+//    它是 Argo CD 控制平面的“大脑”：每个控制器副本通过 clusterSharding 认领一部分 Application，
+//    用 workqueue 做去重与限速，用 informer 缓存做读、用 Patch 做写，尽量避免全量 List。
+// 2）核心速览：
+//    - CompareWith：刷新/对比级别（Nothing < Recent < Latest < LatestForceResolve），可合并取 Max。
+//    - ApplicationController：持有 6 条队列、informer/lister、AppStateManager、LiveStateCache、
+//      sharding 缓存、refreshRequestedApps 等内存状态。
+//    - NewApplicationController：装配依赖、队列、指标服务、事件处理器与缓存。
+//    - Run：启动 informer/缓存/指标服务，并按配置并行启动 status/operation/hydration 等 worker。
+//    - requestAppRefresh / needRefreshAppStatus：刷新请求入队与“是否需要刷新”的判定（软/硬过期、spec 变化、注解触发）。
+//    - processAppRefreshQueueItem：主链路 A 的调谐主循环（条件检查 -> 对比 -> 资源树 -> 健康评估 -> 自动同步判定 -> 状态持久化）。
+//    - processAppOperationQueueItem / processRequestedAppOperation：主链路 B 的操作执行主循环（终结删除、Sync 推进、超时/重试/终止）。
+//    - setOperationState / setOperationStateIfPhase：把 OperationState 以 JSON Patch 写回 API Server，
+//      含 phase 校验（CAS 语义）、404 驱逐与体量超限的降级持久化。
+//    - autoSync：自动同步判定（仅 OutOfSync 触发、防抖防循环、selfHeal 退避、allowEmpty/prune 安全阀）。
+//    - 事件处理器（newApplicationInformerAndLister / applicationEventHandlerFuncs 等）：把资源变化转成入队请求。
+// 3）上下游关系：
+//    上游：cmd/argocd-application-controller 装配并调用 NewApplicationController/Run；
+//          API Server 通过注解（refresh / refresh-type）和 app.Spec.Operation 驱动刷新与操作；
+//    informer 事件（Application/AppProject/托管资源变更）触发入队。
+//    下游：AppStateManager（对比/健康评估）、stateCache（集群资源缓存）、repo-server（清单生成）、
+//          kube/kubectl（集群写操作）、hydrator（manifest hydration）、metricsServer（指标）、
+//          workqueue（去重限速）。
+// 4）建议阅读顺序：先看 ApplicationController 字段与 NewApplicationController 装配，再看 Run 的 worker 编排，
+//    然后沿主链路 A 读 processAppRefreshQueueItem -> needRefreshAppStatus -> autoSync，
+//    最后沿主链路 B 读 processAppOperationQueueItem -> processRequestedAppOperation -> setOperationStateIfPhase。
 import (
 	"bytes"
 	"context"
@@ -122,6 +154,21 @@ func (a CompareWith) Pointer() *CompareWith {
 	return &a
 }
 
+// 【中文导读】ApplicationController 是整个控制平面的共享状态容器与调谐引擎：
+// - 队列：appRefreshQueue（状态刷新）、appComparisonTypeRefreshQueue（带对比级别的刷新请求）、
+//   appOperationQueue（Sync/删除等操作）、projectRefreshQueue（AppProject 变更）、
+//   appHydrateQueue 与 hydrationQueue（hydration 路径）。队列 key 通常为 namespace/name，
+//   workqueue 保证同一 key 同一时刻只被一个 worker 处理，并提供指数退避限速。
+// - 读与写：通过 appInformer/appLister 读取缓存副本，写入时 DeepCopy 后走 API Server Patch，
+//   再 writeBackToInformer 回填本地 informer，降低“缓存陈旧导致重复操作”的风险。
+// - 共享状态：refreshRequestedApps（map + Mutex，记录外部请求的 CompareWith 级别，取 Max 合并）、
+//   lastReconciledAt（map + RWMutex，心跳机制下的最近调谐时间，减少高频 status 写）、
+//   projByNameCache（sync.Map 缓存 AppProject）、clusterSharding（决定本副本负责哪些 Application）。
+// - 并发安全：状态刷新与操作处理是两套独立 worker，靠 app.Operation 字段与 API Server 上的
+//   OperationState 并发控制（expectedPhase）来协调，而不是靠进程内全局锁。
+//
+// [学习思考] 为什么状态刷新（主链路 A）与操作执行（主链路 B）要拆成两条独立队列而不是一个循环里串行完成？
+// 提示：从耗时差异（对比/渲染 vs 集群 apply 等待）、并发度、以及“同步进行中仍需刷新状态”的需求考虑。
 // ApplicationController is the controller for application resources.
 type ApplicationController struct {
 	cache                *appstatecache.Cache
@@ -174,6 +221,17 @@ type ApplicationController struct {
 	hydrator *hydrator.Hydrator
 }
 
+// 【中文导读】NewApplicationController 负责装配控制器全部依赖，不启动任何 goroutine：
+// 1）校验 clusterCache 配置，创建 ArgoDB，校验/填充刷新超时、限速器配置（nil 时用默认限速器）；
+// 2）为 6 条 workqueue 绑定自定义限速器与 Prometheus 队列名；
+// 3）按配置创建 hydrator、kubectl 并发信号量（kubectlParallelismLimit > 0 时生效）；
+// 4）构造 Application/AppProject informer 并注册事件处理器，可选创建 Deployment informer
+//    （dynamicClusterDistributionEnabled 为真时才创建，并在 readiness 探针中做心跳与 shard 重算）；
+// 5）创建 MetricsServer（含 readiness 检查回调）、LiveStateCache、AppStateManager 并挂到控制器上。
+// 返回 error 表示初始化期即失败（配置非法、informer 事件注册失败、指标服务监听失败等）。
+//
+// [学习思考] readiness 探针里直接承担 shard 心跳更新与 resyncAppsAfterShardChange 是否有副作用风险？
+// 提示：探针被 kubelet 周期调用、可能并发触发，考虑 UpdateShard 返回 false 的幂等保护与失败语义。
 // NewApplicationController creates new instance of ApplicationController.
 func NewApplicationController(
 	namespace string,
@@ -949,6 +1007,20 @@ func normalizeHydrationProcessors(hydrationProcessors int) int {
 	return hydrationProcessors
 }
 
+// 【中文导读】Run 是控制器的主入口，负责启动所有后台组件与 worker 并阻塞到 ctx 结束：
+// 1）defer 关闭全部 workqueue，保证退出时 worker 不再取到新任务；
+// 2）启动 Cluster Secret 更新器、指标集群信息源、可选 Deployment informer；
+// 3）初始化 clusterSharding（列出集群与 Application 做分片映射），启动 app/project informer，
+//    初始化 stateCache 并等待两个 informer 缓存同步完成（否则超时退出）；
+// 4）启动 LiveStateCache 与指标 HTTP 服务；
+// 5）按参数启动 worker 池：statusProcessors 个 processAppRefreshQueueItem worker、
+//    operationProcessors 个 processAppOperationQueueItem worker，各 1 个 comparisonType 与 project 队列 worker；
+// 6）hydrator 非空时再启动 1 个 appHydrateQueue worker（仅做判断与转投递）和
+//    hydrationProcessors 个 hydrationQueue worker（按 {repo, revision, branch} 去重并行生成清单）。
+// 每个 worker 都是 wait.Until 包装“尽量消费直到队列暂时为空”的循环，panic 在单个 item 处理函数内兜底恢复。
+//
+// [学习思考] 为什么 hydration queue 的 worker 数可以水平扩展，而 app hydrate queue 只需要 1 个 worker？
+// 提示：对比两条队列的 key 粒度与“同一 key 不会被两个 worker 同时处理”的去重语义，以及状态写入放在哪一侧。
 func (ctrl *ApplicationController) Run(ctx context.Context, statusProcessors int, operationProcessors int, hydrationProcessors int) {
 	defer runtime.HandleCrash()
 	defer ctrl.appRefreshQueue.ShutDown()
@@ -1045,6 +1117,16 @@ func (ctrl *ApplicationController) Run(ctx context.Context, statusProcessors int
 	<-ctx.Done()
 }
 
+// 【中文导读】requestAppRefresh 是对外（事件处理器、autoSync 退避等）的统一刷新入队入口：
+// - 同时给出 compareWith 与 after 时：走 appComparisonTypeRefreshQueue，key 为 "appKey/compareWith"，
+//   延迟 after 后处理，适合“指定对比级别 + 延迟重试”的场景；
+// - 只给 compareWith：把级别按 Max 合并写入 refreshRequestedApps（mutex 保护），
+//   之后仍入 appRefreshQueue，由消费端 isRefreshRequested 取出并删除（一次性消费）；
+// - 只给 after：AddAfter 延迟入队；都不给：AddRateLimited 立即按限速入队。
+// 注意 refreshRequestedApps 的 key 需与 isRefreshRequested 的入参（QualifiedName）一致。
+//
+// [学习思考] refreshRequestedApps 采用“写入时取 Max、消费时删除”的 map 语义，与直接给队列 key 编码级别相比有何取舍？
+// 提示：多次刷新请求在 workqueue 去重合并时，如何保证不丢失更高的 CompareWith 级别；内存 map 的清理时机是否完备。
 // requestAppRefresh adds a request for given app to the refresh queue. appName
 // needs to be the qualified name of the application, i.e. <namespace>/<name>.
 func (ctrl *ApplicationController) requestAppRefresh(appName string, compareWith *CompareWith, after *time.Duration) {
@@ -1076,6 +1158,18 @@ func (ctrl *ApplicationController) isRefreshRequested(appName string) (bool, Com
 	return ok, level
 }
 
+// 【中文导读】processAppOperationQueueItem 是主链路 B（Operation Sync 队列）的消费入口，单次处理一个 appKey：
+// 1）从 appOperationQueue 取 key，shutdown 则返回 false 结束 worker 循环；
+// 2）defer 恢复 panic 并调用 Done(key)，保证异常不泄漏队列语义；
+// 3）从 informer 索引取 Application，不存在/类型不符/不满足 shouldProcessOperation（无 Operation 且未删除）则跳过；
+// 4）若存在 app.Operation，先从 API Server 拉取最新对象，避免 informer 陈旧导致重复 Sync——
+//    因为 Application 会被 controller 与 API Server 同时修改；404 时 evictDeletedApp 清理本地缓存；
+// 5）按状态分派：有 Operation 走 processRequestedAppOperation；
+//    有 DeletionTimestamp 走 finalizeApplicationDeletion（失败则写 DeletionError 条件并记 Warning 事件）。
+// 返回值 processNext 表示本 worker 是否应继续下一次 Get。
+//
+// [学习思考] 为什么这里对带 Operation 的应用要绕过 informer 直接 Get 最新对象，而删除路径却没有强制先 Get？
+// 提示：考虑 Sync 操作的幂等性与“重复触发”后果，以及 DeletionTimestamp 更新频率与 finalize 内部行为。
 func (ctrl *ApplicationController) processAppOperationQueueItem() (processNext bool) {
 	appKey, shutdown := ctrl.appOperationQueue.Get()
 	if shutdown {
@@ -1607,6 +1701,18 @@ func (ctrl *ApplicationController) setAppCondition(app *appv1.Application, condi
 	}
 }
 
+// 【中文导读】processRequestedAppOperation 执行 Application 上请求的操作，是操作状态机核心：
+// - 入口：由 processAppOperationQueueItem 调用，ctx 以 Background 为根，并开启 controller.Operation trace；
+// - 状态机：从 app.Status.OperationState 恢复进行中操作，处理 Terminating 恢复、syncTimeout 超时转 Terminating、
+//   失败后按 RetryStrategy.NextRetryAt 安排重试（未到时间直接 requeueAfter 返回）；
+// - 执行：调用 AppStateManager.SyncAppState 推进 Sync（含删除/资源级操作），期间通过回调持久化 OperationState；
+// - 收尾：完成的 Operation 通过 JSON Patch 清空 app.Operation 字段；panic 被 defer 捕获并置为 OperationError；
+// - 重入：defer 中无条件把 appKey 以 requeueAfter（默认 appOperationMaxRequeueInterval，
+//   并按 syncTimeout 剩余时间收紧）重新入队，用于持续轮询进行中的同步；已处于 Terminating 时不收紧超时。
+// 注意：操作结果通过写入 state.Phase 表达而非返回值，span 状态也在 defer 中根据最终 phase 设置。
+//
+// [学习思考] 操作完成后为什么既要清空 app.Operation 又要保留 app.Status.OperationState？两者分别由谁写入、谁消费？
+// 提示：考虑 API Server/CLI 发起操作的并发保护（ErrAnotherOperationInProgress）与历史结果展示、自动同步防抖判定。
 func (ctrl *ApplicationController) processRequestedAppOperation(app *appv1.Application) {
 	logCtx := log.WithFields(applog.GetAppLogFields(app))
 	// processAppOperationQueueItem is a workqueue entry point with no inbound request
@@ -1853,6 +1959,19 @@ func (ctrl *ApplicationController) setOperationState(ctx context.Context, app *a
 	ctrl.setOperationStateIfPhase(ctx, app, state, "")
 }
 
+// 【中文导读】setOperationStateIfPhase 负责把 OperationState 持久化回 Application 的 status：
+// - 空 phase 直接 panic（暴露调用方漏设状态的 bug）；Completed 的 phase 自动补 FinishedAt；
+// - 若状态与内存中完全一致且无需清空 app.Operation，则跳过 Patch，避免无意义写入；
+// - 通过 operationStatePatch 生成 JSON Patch（expectedPhase 非空时附带前置 phase 校验，
+//   作为服务端原子 CAS，防止覆盖并发写入的其他阶段，比如外部刚把阶段改为 Terminating）；
+// - 使用 kube.RetryUntilSucceed 以 1s 超时重试 Patch：404 视为应用已删除并 evict 后停止；
+//   Invalid 且带 expectedPhase 时重新读取最新对象、用 keepTerminating 降级后重试；
+// - 若报错为 Resource 体量超限（payload too large），不重试，改为 persistOperationStateFallback
+//   写入精简/降级状态（可能先转 Terminating 再最小 Error，甚至完全无法写入）；
+// - 最终以实际写入的 persistedState 记录完成指标与事件。
+//
+// [学习思考] expectedPhase 校验为什么需要放在 JSON Patch 里交给 API Server 执行，而不是在本地先读后写？
+// 提示：考虑 controller 与 API Server/CLI 并发修改 OperationState 的竞态，以及乐观并发与资源版本冲突的区别。
 func (ctrl *ApplicationController) setOperationStateIfPhase(ctx context.Context, app *appv1.Application, state *appv1.OperationState, expectedPhase synccommon.OperationPhase) {
 	logCtx := log.WithFields(applog.GetAppLogFields(app))
 	if state.Phase == "" {
@@ -2180,6 +2299,21 @@ func (ctrl *ApplicationController) PatchAppWithWriteBack(ctx context.Context, na
 	return patchedApp, err
 }
 
+// 【中文导读】processAppRefreshQueueItem 是主链路 A（Refresh/Status 队列）的调谐主循环：
+// 1）取 appKey，defer 恢复 panic 与 Done(key)；从 informer 取 origApp；
+// 2）先只用 informer 副本调用 needRefreshAppStatus 判定是否需要刷新（不需要则零拷贝快速返回）；
+// 3）需要时 DeepCopy 出 origApp/app，开启 controller.Refresh span 与耗时/指标统计；
+// 4）comparisonLevel == ComparisonWithNothing 时尝试走“仅重建资源树”的轻量路径；
+// 5）refreshAppConditions 校验项目/集群/源等条件，有错则置 Unknown 状态、清缓存树并持久化返回；
+// 6）获取目标集群，读取 operationState 中的 local manifests 与多源/path 信息，调用 AppStateManager
+//    做清单生成/对比/健康评估，写入 managed resources、资源树与状态缓存；
+// 7）比较结果落盘前处理 refresh 注解（handleRefreshAnnotation），调用 autoSync 决定是否发起自动同步；
+//    依据 persisted status 调用 persistAppStatus / persistReconciliationStatus 写回并更新 lastReconciledAt；
+// 8）最后按需重新入队（延迟刷新/重试退避）。
+// 关键不变量：任何分支出错都要么持久化降级状态、要么保持旧状态并不破坏缓存，且不能无限占用 worker。
+//
+// [学习思考] 为什么在 needRefreshAppStatus 之后才 DeepCopy，且 comparisonLevel==ComparisonWithNothing 可以直接返回？
+// 提示：考虑大对象拷贝开销与 informer 共享缓存不可被修改的安全性；以及 refreshType/compareWith 的语义差别。
 func (ctrl *ApplicationController) processAppRefreshQueueItem() (processNext bool) {
 	patchDuration := time.Duration(0) // time spent in doing patch/update calls
 	setOpDuration := time.Duration(0) // time spent in doing Operation patch calls in autosync
@@ -2512,6 +2646,17 @@ func currentSourceEqualsSyncedSource(app *appv1.Application) bool {
 	return source.Equals(&app.Status.Sync.ComparedTo.Source)
 }
 
+// 【中文导读】needRefreshAppStatus 决定一个 Application 是否需要进入刷新对比流程，返回 (是否刷新, RefreshType, CompareWith)：
+// - effectiveStatus 结合 persisted ReconciledAt 与内存心跳 lastReconciledAt，再计算软过期（statusRefreshTimeout）
+//   与硬过期（statusHardRefreshTimeout）；
+// - 有用户刷新注解（IsRefreshRequested）时强制 CompareWithLatestForceResolve，并按请求类型返回 normal/hard；
+// - 否则依次检查：spec.source 与 ComparedTo 不一致（强制解析最新 revision）、对比过期（软过期 normal，
+//   硬过期 hard）、destination 变化、managedNamespaceMetadata 变化、ignoreDifferences 变化、
+//   以及 controller 内部按级别排队的 refreshRequestedApps（由 isRefreshRequested 消费取出）；
+// - 判定基于 informer 副本只读不写，因此调用方可在 DeepCopy 之前先做过滤，避免无谓拷贝。
+//
+// [学习思考] 软过期与硬过期（normal/hard refresh）为什么都需要？仅用“过期就全量对比”会带来什么代价？
+// 提示：考虑 repo-server 生成清单的缓存与负载、目标集群实时状态获取成本，以及 revision 解析缓存。
 // needRefreshAppStatus answers if application status needs to be refreshed.
 // Returns true if application never been compared, has changed or comparison result has expired.
 // Additionally, it returns whether full refresh was requested or not.
@@ -3024,6 +3169,20 @@ func (ctrl *ApplicationController) persistAppStatus(ctx context.Context, orig *a
 	return patchDuration
 }
 
+// 【中文导读】autoSync 在状态刷新末尾被调用，判定并持久化一次自动同步 Operation（返回条件与耗时）：
+// - 前置条件：启用 automated sync、无其他 Operation 进行中、未在删除；不满足直接返回；
+// - 防回滚/防循环：skipRolledBackRevision 阻止对刚回滚 revision 的自动同步；
+//   只对 OutOfSync 触发；禁用 prune 时若所有差异都只是“待 prune 资源”则跳过；
+// - 构造 SyncOperation（单源/多源、prune、syncOptions、retry 策略），通过 alreadyAttemptedSync 检查
+//   上一次同 revision/参数覆盖的尝试：上一次失败则返回 SyncError 条件不再重试；
+//   上一次成功且未开 selfHeal 则跳过；开了 selfHeal 则递增 SelfHealAttemptsCount、按退避重排刷新、
+//   只针对非 Synced 资源做自我修复；
+// - 安全阀：启用 prune 且未启用 allowEmpty 时，若所有资源都需要 prune，则拒绝同步避免清空全部资源；
+// - 写操作：用 argo.SetAppOperationChecked 做比较后设置（带回调再次校验回滚状态，避免刷新期间状态变化），
+//   成功后写回 informer 并记录 OperationStarted 事件。
+//
+// [学习思考] 为什么 autoSync 在本地检查 app.Operation 之后，仍要用 SetAppOperationChecked 再做一次校验与设置？
+// 提示：考虑 informer 缓存陈旧、用户/其他副本并发设置 Operation、以及 Sync 重复触发导致的副作用。
 // autoSync will initiate a sync operation for an application configured with automated sync
 func (ctrl *ApplicationController) autoSync(ctx context.Context, app *appv1.Application, syncStatus *appv1.SyncStatus, resources []appv1.ResourceStatus, shouldCompareRevisions bool) (*appv1.ApplicationCondition, time.Duration) {
 	_, span := tracer.Start(ctx, "controller.autoSync")
@@ -3208,6 +3367,13 @@ func (r rolledBackRecord) equal(app *appv1.Application) bool {
 	return r.revision == app.Status.RolledBackRevision && slices.Equal(r.revisions, app.Status.RolledBackRevisions) && r.code == app.Status.AutoSyncResumeCode
 }
 
+// 【中文导读】skipRolledBackRevision 实现“回滚感知的自动同步”：当应用被回滚后，自动同步不应立刻把
+// 应用又同步回被回滚的 revision，否则用户回滚会被自愈逻辑覆盖。它结合 RolledBackRevision(s) 与
+// AutoSyncResumeCode 记录判断：目标 revision 仍是回滚源时跳过；目标 revision 已变化时通过
+// autoSyncResumed（如 Git 新提交携带回滚生成的代码）决定是否解除暂停并清理记录。
+//
+// [学习思考] 回滚后“暂停自动同步”的解除条件为什么不能简单设为“revision 变化”，而要校验新提交是否包含回滚代码？
+// 提示：考虑用户回滚后 Git 仓库继续前进的场景，若无条件恢复会立即把旧配置重新同步回来。
 // skipRolledBackRevision implements rollback-aware automated sync. It reports whether automated sync has to be
 // skipped, along with the condition explaining why when there is one worth surfacing. Automated sync is skipped
 // while the desired revision is still the revision the application was rolled back from, and also while the
@@ -3663,6 +3829,20 @@ func (ctrl *ApplicationController) invalidateAppLocalCache(obj any) {
 // are ignored. DeleteFunc unwraps cache.DeletedFinalStateUnknown tombstones and
 // immediately enqueues a refresh, while add/update use the rate-limited queues. The
 // cluster sharding cache is updated to reflect the application's lifecycle.
+// 【中文导读】applicationEventHandlerFuncs 注册 Application informer 的 Add/Update/Delete 事件处理器，
+// 是把集群/用户变化翻译成队列任务的关键桥梁：
+// - 只处理本副本认领的应用（canProcessApp：命名空间白名单 + clusterSharding 判定）；
+// - Add：清理本地缓存、入刷新队列（rate-limited）、更新 sharding 映射；
+// - Update：目标集群或 skip-reconcile 注解变化导致“由可处理变为不可处理”时清理该应用本地缓存；
+//   启用自动同步时提升 CompareWith；配置了 jitter 且仅状态回写（ResourceVersion 未变）时随机延迟打散；
+//   调用 requestAppRefresh 统一入队；hydrator 开启时投递 appHydrateQueue；有 Operation/待删除时投递操作队列；
+//   最后更新 sharding 映射；
+// - Delete：先解包 DeletedFinalStateUnknown 墓碑，先 forgetReconciled（即使被重分片也能清理），
+//   可处理时直接入刷新队列（立即处理删除清理）并删除 sharding 映射。
+//
+// [学习思考] Update 中“旧对象不可处理、新对象可处理时清理本地缓存”以及 Delete 先 forgetReconciled 再判权，
+// 分别防止了哪类由于分片重分配或缓存残留导致的一致性问题？
+// 提示：考虑两个控制器副本先后处理同一应用时，appstate 缓存中的资源树/状态由谁写入、由谁失效。
 func (ctrl *ApplicationController) applicationEventHandlerFuncs() cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {

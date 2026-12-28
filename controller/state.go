@@ -1,5 +1,45 @@
 package controller
 
+// 【文件导读】
+//
+// 1) 定位：本文件属于学习阶段 3B（Application 状态比对核心：Live vs Target 匹配与 Diff），
+//    是主链路 A 的核心实现：从 RepoServer 取目标清单（GetRepoObjs）与从 ClusterCache
+//    取实时资源（liveStateCache.GetManagedLiveObjs），经 规范化/去重 -> 协调(Reconcile) ->
+//    健康评估与 Diff（argodiff.StateDiffs）-> 汇总为 comparisonResult，最终由上层写回
+//    Application.status（syncStatus / healthStatus / resources / conditions）。
+//
+// 2) 核心结构体/接口/入口速览：
+//    - AppStateManager 接口：对外暴露 CompareAppState、SyncAppState、EvaluateAppRevisionsChanges、
+//      GetRepoObjs 四个能力，便于上层与测试隔离实现。
+//    - appStateManager 结构体：持有 db、settingsMgr、liveStateCache、cache、repoClientset、
+//      resourceTracking 等依赖，并带有 repoErrorCache（按 app 记录 repo 错误首次出现时间）等运行态。
+//    - comparisonResult：一次比对的完整产物（同步状态、健康状态、逐资源摘要、managedResources、
+//      reconciliationResult、diffConfig/diffResultList、钩子标记与各阶段耗时 timings）。
+//    - managedResource：协调后的单个资源视图（Target/Live/Diff/Group/Kind/Namespace/Name/Hook 等）。
+//    - CompareAppState：比对总编排入口（本文件主干，约 500 行）。
+//    - GetRepoObjs / EvaluateAppRevisionsChanges / evaluateRevisionChanges：向 RepoServer 要清单，
+//      以及「不生成清单、只看 revision 是否变化」的廉价预检。
+//    - NormalizeTargetObjects：目标清单的命名空间归一、去重与重复资源告警（deduplicate 逻辑在此）。
+//    - partitionTargetObjsForSync：把 PreDelete/PostDelete 钩子从传给 gitops-engine 的清单中分流。
+//    - shouldUseServerSideDiff / targetsMatchCachedDiff / useDiffCache：服务端 Diff 判定与 Diff 缓存复用。
+//    - isSelfReferencedObj：基于资源追踪（label/annotation）判定 live 对象是否确属本 Application。
+//
+// 3) 上下游调用关系：
+//    - 上游：controller 的 Application 刷新/对比调谐逻辑（appcontroller），由它准备 sources、
+//      revisions、project、localManifests 等入参并调用 CompareAppState / EvaluateAppRevisionsChanges；
+//      SyncAppState 的同步前比对也复用同一套结果。
+//    - 下游：repoClientset（RepoServer GenerateManifest/UpdateRevisionForPaths 等 RPC）、
+//      db（仓库/集群/项目配置）、settingsMgr（trackingMethod、resourceOverrides、compareOptions 等）、
+//      liveStateCache（ClusterCache + 受管 live 对象集合）、resourceTracking（app instance label/annotation）、
+//      gitops-engine 的 sync.Reconcile / syncwaves.Wave / hookutil / ignore、util/argo/diff（StateDiffs / DiffConfig）、
+//      setApplicationHealth（健康评估）、appstatecache（managed resources 与 diff 缓存）、metricsServer。
+//    - 跨模块契约：进入 gitops-engine 前会过滤钩子/跳过对象并归一命名空间与追踪标签；失败时通过
+//      ApplicationCondition + 资源状态 Unknown 而非直接返回 error 表达（除 ErrCompareStateRepo 短路外）。
+//
+// 4) 建议阅读顺序：先读 appStateManager 与 comparisonResult 建立全局数据模型，再通读
+//    CompareAppState 的五个阶段（取目标清单 -> 归一/去重/排除 -> 取 live 并做项目权限与共享资源校验 ->
+//    Reconcile + Diff（含 SSD/缓存） -> 逐资源 SyncStatus 与 Health 汇总），随后按需回看
+//    GetRepoObjs、NormalizeTargetObjects、targetsMatchCachedDiff/useDiffCache、isSelfReferencedObj。
 import (
 	"context"
 	"encoding/json"
@@ -82,6 +122,9 @@ func (r *resourceInfoProviderStub) IsNamespaced(_ schema.GroupKind) (bool, error
 	return false, nil
 }
 
+// managedResource 是协调（Reconcile）后「一对 Target/Live」的单资源完整视图，
+// 供健康评估 setApplicationHealth、diff 结果关联与缓存（managed resources 序列化）使用。
+// Target/Live 任一可为 nil（纯 live=需清理/孤儿，纯 target=待创建）；Diff 由 diffResults 按索引对齐填入。
 type managedResource struct {
 	Target          *unstructured.Unstructured
 	Live            *unstructured.Unstructured
@@ -95,6 +138,14 @@ type managedResource struct {
 	ResourceVersion string
 }
 
+// AppStateManager 是 Controller 比对/同步层的能力接口：
+//   - CompareAppState：对比目标清单与实时集群状态，产出 comparisonResult（只读计算，不直接改 status）；
+//   - SyncAppState：以 OperationState 驱动实际同步/终止（见 sync.go）；
+//   - EvaluateAppRevisionsChanges：不生成清单，仅判断各 source 的 revision 是否变化（廉价预检）；
+//   - GetRepoObjs：向 RepoServer 请求生成清单并返回 unstructured 对象与 ManifestResponse。
+//
+// 抽象出接口便于上层与单测替换实现；注意 CompareAppState 与 GetRepoObjs 都是无副作用（除缓存/Diff 缓存与
+// repoErrorCache 外）的查询语义。
 // AppStateManager defines methods which allow to compare application spec and actual application state.
 type AppStateManager interface {
 	CompareAppState(ctx context.Context, app *v1alpha1.Application, project *v1alpha1.AppProject, revisions []string, sources []v1alpha1.ApplicationSource, noCache bool, noRevisionCache bool, localObjects []string, hasMultipleSources bool) (*comparisonResult, error)
@@ -103,6 +154,15 @@ type AppStateManager interface {
 	GetRepoObjs(ctx context.Context, app *v1alpha1.Application, sources []v1alpha1.ApplicationSource, appLabelKey string, revisions []string, noCache, noRevisionCache bool, sourceIntegrity *v1alpha1.SourceIntegrity, proj *v1alpha1.AppProject, sendRuntimeState bool) ([]*unstructured.Unstructured, []*apiclient.ManifestResponse, bool, error)
 }
 
+// comparisonResult 是一次 CompareAppState 的完整产物，上层据此写回 Application.status：
+//   - syncStatus：整体同步状态（Synced/OutOfSync/Unknown）与 ComparedTo/Revisions；
+//   - healthStatus / healthMessage：由 setApplicationHealth 汇总的健康结论；
+//   - resources：逐资源摘要（含 SyncWave、RequiresPruning、RequiresDeletionConfirmation、Status）；
+//   - managedResources：与 resources 同索引的 Target/Live/Diff 明细，用于后续缓存与健康评估；
+//   - reconciliationResult：gitops-engine 协调结果（Target/Live/Hooks 三组切片，索引一一对应）；
+//   - diffConfig / diffResultList：本次 Diff 的配置与逐资源结果（供同步时 RespectIgnoreDifferences 等复用）；
+//   - timings：各阶段（git/dedup/live/diff/health 等）耗时，用于日志与性能观测。
+//
 // comparisonResult holds the state of an application after the reconciliation
 type comparisonResult struct {
 	syncStatus           *v1alpha1.SyncStatus
@@ -132,6 +192,20 @@ func (res *comparisonResult) GetHealthStatus() health.HealthStatusCode {
 	return res.healthStatus
 }
 
+// appStateManager 聚合比对所需的全部依赖与运行态，本身没有显式锁（依赖上层按 app 维度串行调谐来避免竞态，
+// 因此其中唯一的可变共享字段 repoErrorCache 使用 sync.Map 兜底）：
+//   - 配置/元数据来源：db、settingsMgr（trackingMethod/overrides/compareOptions）、project；
+//   - 清单来源：repoClientset（RepoServer）；实时状态来源：liveStateCache（ClusterCache）；
+//   - 缓存：cache（appstatecache，存 managed resources 与 diff 缓存）、repoErrorCache（app -> 首次 repo 错误时间）；
+//   - 开关：statusRefreshTimeout（比较结果过期判定）、serverSideDiff（服务端 diff）、
+//     persistResourceHealth（是否持久化逐资源健康）、ignoreNormalizerOpts、resourceTracking。
+//
+// repoErrorGracePeriod 配合 repoErrorCache 实现「repo 错误宽限期内短路返回 ErrCompareStateRepo」。
+//
+// [学习思考] repoErrorCache 以 app.Name 为键记录 repo 错误首次出现时间，并配合 repoErrorGracePeriod
+// 决定是否短路返回 ErrCompareStateRepo。若同一应用短时间内被并发 reconcile、或错误与成功交替出现、
+// 或 noRevisionCache（Level 3 全量比对）被触发，这套「宽限期」状态机可能产生哪些边界行为？
+// 提示：error 分支只有 !noRevisionCache 才会写入或短路；成功分支会 Delete；注意并发读写与结果一致性。
 // appStateManager allows to compare applications to git
 type appStateManager struct {
 	metricsServer         *metrics.MetricsServer
@@ -153,6 +227,17 @@ type appStateManager struct {
 	ignoreNormalizerOpts  normalizers.IgnoreNormalizerOpts
 }
 
+// EvaluateAppRevisionsChanges 是「廉价预检」：不调用 GenerateManifest，只逐 source 走 evaluateRevisionChanges，
+// 判断 revision 是否变化（同一 source 可直接命中 revision 相等短路，ref source 恒返回无变化）。
+// 若所有 source 均无变化，则把缓存的 manifests 更新到当前 revision；返回是否有任一 source 变化、
+// 以及各 source 解析后的 revision（顺序与 sources 一致）。
+// 与 CompareAppState 对比：本函数避免高成本的清单生成，但可能因 ref source / SourceHydrator / 多源索引
+// 对齐等原因走慢路径（见 evaluateRevisionChanges）。
+//
+// [学习思考] EvaluateAppRevisionsChanges 会针对多源、ref source、SourceHydrator(dry source) 等分支调整
+// 用于比对的 syncedRevision/sourceIndex。哪些场景下「revision 未变」但目标清单实际已变（或反之），
+// 只靠 revision 相等短路会带来漏比/误判？这对缓存失效策略意味着什么？
+// 提示：关注 ref source 的「变更归因到引用它的 source」、manifest-generate-paths 注解、LastComparedDryRevision。
 // EvaluateAppRevisionsChanges checks if any source revisions have changes without generating manifests.
 // If it does not, then the cached manifests are updated to the current revisions.
 // Returns whether any changes were detected across all sources and the resolved revision per source (same order as sources).
@@ -225,6 +310,19 @@ func (m *appStateManager) EvaluateAppRevisionsChanges(ctx context.Context, app *
 	return hasChanges, resolvedRevisions, nil
 }
 
+// GetRepoObjs 向 RepoServer 请求为给定 sources 生成目标清单，并解析为 unstructured 对象返回。
+// 返回值：(targetObjs, manifestInfos, revisionsMayHaveChanges, err)：
+//   - manifestInfos 保留每个 source 的 ManifestResponse（Revision、SourceType、SourceIntegrityResult 等），
+//     供 CompareAppState 填充 appSourceTypes、Revision(s)、完整性校验与 diff 缓存判定；
+//   - revisionsMayHaveChanges 表示是否存在「疑似有变化」的 source（用于上层缓存/同步判断）；
+//   - 内部先做 Helm/OCI 仓库的项目权限过滤，再按单源/多源并发向 repo-server 取清单，最后解码并记录阶段耗时。
+//
+// 注意：本函数只负责「取清单」，不做命名空间归一/去重/排除（那些在 NormalizeTargetObjects 与 CompareAppState 中）。
+//
+// [学习思考] GetRepoObjs 为每个 source 生成清单时同时串联了缓存/Revision 检查（noCache、noRevisionCache）、
+// 项目级 Helm/OCI 仓库许可、以及 source integrity。多源场景下「部分 source 成功、部分失败」时错误如何聚合？
+// 这些参数（noCache vs noRevisionCache）分别影响哪些层级的缓存，误用会导致什么「该刷新不刷新」的故障？
+// 提示：noCache 偏 RepoServer 清单缓存，noRevisionCache 偏 revision 解析/比对缓存；留意权限过滤发生在调用前。
 // GetRepoObjs will generate the manifests for the given application delegating the
 // task to the repo-server. It returns the list of generated manifests as unstructured
 // objects. It also returns the full response from all calls to the repo server as the
@@ -574,6 +672,19 @@ func unmarshalManifests(manifests []string) ([]*unstructured.Unstructured, error
 	return targetObjs, nil
 }
 
+// NormalizeTargetObjects 对目标清单做「归一 + 去重」预处理，是进入 Reconcile 前的第一道清洗：
+//   - 命名空间归一：cluster-scoped 资源强制清空 namespace；namespaced 资源缺省 namespace 时补为 app 目标 namespace；
+//     一旦 namespace 被改写，就调用 setAppInstance 重新写入应用追踪标识（label/annotation），避免追踪信息与对象不一致；
+//   - 去重（deduplicate）：以 Group/Kind/Namespace/Name 组成 ResourceKey 分组（generateName 对象用 generateName+序号
+//     兜底出唯一 key），同 key 出现多次时保留「最后一个」定义，并为重复资源追加 RepeatedResourceWarning 条件。
+//
+// 注意：本函数会原地修改传入对象（SetNamespace），返回值不保证保持输入顺序（按 map 遍历）。
+// 返回值：去重后的对象列表、重复资源告警条件、错误（仅 setAppInstance 失败时）。
+//
+// [学习思考] 去重采用「保留最后一个」并只发警告，而非报错拒绝；同时 map 遍历会打乱原有顺序。
+// 在「多源/多环境 overlay 同名资源被覆盖」与「依赖清单顺序或 SyncWave 排序」的场景下，这种行为会带来
+// 哪些确定性/可预期性问题？为何追踪标签要在 namespace 改写后重算，而不是只做一次？
+// 提示：ResourceKey 的构成；键/值 map 遍历非确定性；namespace 变化会影响基于 namespace 的追踪标识计算。
 func NormalizeTargetObjects(namespace string, objs []*unstructured.Unstructured, infoProvider kubeutil.ResourceInfoProvider, setAppInstance func(*unstructured.Unstructured) error) ([]*unstructured.Unstructured, []v1alpha1.ApplicationCondition, error) {
 	targetByKey := make(map[kubeutil.ResourceKey][]*unstructured.Unstructured, len(objs))
 	for i := range objs {
@@ -657,6 +768,11 @@ func isManagedNamespace(ns *unstructured.Unstructured, app *v1alpha1.Application
 	return ns != nil && ns.GetKind() == kubeutil.NamespaceKind && ns.GetName() == app.Spec.Destination.Namespace && app.Spec.SyncPolicy != nil && app.Spec.SyncPolicy.ManagedNamespaceMetadata != nil
 }
 
+// partitionTargetObjsForSync 将目标清单拆分成「交给 gitops-engine sync 的部分」与 PreDelete/PostDelete 钩子标记：
+//   - PreDelete / PostDelete 钩子如果声明了 gitops-engine 可识别的同步阶段标记，仍保留在 syncObjs 中由引擎处理；
+//   - 否则将其从传给引擎的清单里剔除，仅通过 hasPreDeleteHooks/hasPostDeleteHooks 告知上层（用于 finalizer 管控）。
+//
+// 该分流避免同一删除钩子既被 gitops-engine 处理又被控制器的 finalizer 逻辑重复处理，导致重复执行。
 // partitionTargetObjsForSync returns the manifest subset passed to gitops-engine sync, and whether
 // the full manifest set declared PreDelete and/or PostDelete hooks (for finalizer handling).
 // Uses isPreDeleteHook / isPostDeleteHook / hasGitOpsEngineSyncPhaseHook from hook.go.
@@ -679,6 +795,25 @@ func partitionTargetObjsForSync(targetObjs []*unstructured.Unstructured) (syncOb
 	return syncObjs, hasPreDeleteHooks, hasPostDeleteHooks
 }
 
+// CompareAppState 是 Application 状态比对的编排主干，按阶段顺序执行（每阶段写入 ts checkpoint）：
+//  1. 取目标清单：本地 localManifests 或 GetRepoObjs；失败时记录 Condition 并受 repoErrorGracePeriod 宽限短路；
+//  2. 归一/去重/过滤：NormalizeTargetObjects（命名空间归一 + 去重）→ 按 ResourcesFilter 剔除 excluded 资源与
+//     不匹配 label selector 的目标（selector 排除同时从 live 集合删除，避免变成孤儿被 prune）；
+//  3. 取实时状态并校验：liveStateCache.GetManagedLiveObjs → 项目权限检查（非同项目/不许可即剔除）→
+//     共享资源告警（app instance label 指向其他应用）→ managedNamespaceMetadata 场景的「虚拟 namespace 补齐」；
+//  4. 协调与 Diff：partitionTargetObjsForSync → sync.Reconcile(target, live) → 构建 DiffConfig
+//     （忽略规则、overrides、tracking、OpenAPI resolver、SSD dry-run applier、diff 缓存复用）→ argodiff.StateDiffs；
+//  5. 汇总：逐资源计算 SyncStatus（OutOfSync/Unknown/Synced，考虑 hook/skip/ignore/IgnoreExtraneous 与
+//     isSelfReferencedObj）→ 总体 syncCode → setApplicationHealth 计算健康 → 组装 comparisonResult 与 conditions。
+//
+// 不变量/并发要点：reconciliation.Target/Live、managedResources、resourceSummaries、diffResults.Diffs 按索引一一对应；
+// 任何加载失败都把 failedToLoadObjs 置真并将资源/整体状态降级为 Unknown，而不是直接返回错误；
+// 函数本身不写 Application CR（写回由上层完成），仅可能更新缓存（diff 缓存）与 repoErrorCache。
+//
+// [学习思考] CompareAppState 把「加载失败」统一降级为 Unknown 并通过 conditions 上报，同时仍尽量返回结果；
+// 这条策略对「避免误自动同步/误 prune」有什么价值？反过来，在多阶段中某些失败（如 live 加载失败、diff 失败、
+// 权限查询失败）被吞掉后，可能让上层做出错误决策吗？请结合 failedToLoadObjs 的赋值点与 syncCode 的最终判定分析。
+// 提示：关注 Unknown 状态如何抑制 auto-sync；关注 selectorExcludedKeys 同步删 live、managedNamespace 补齐等副作用。
 // CompareAppState compares application git state to the live app state, using the specified
 // revision and supplied source. If revision or overrides are empty, then compares against
 // revision and overrides in the app spec.
@@ -1207,6 +1342,9 @@ func (m *appStateManager) CompareAppState(ctx context.Context, app *v1alpha1.App
 	return &compRes, nil
 }
 
+// shouldUseServerSideDiff 决定是否启用服务端 Diff（SSD），优先级：
+// 显式注解 ServerSideDiff=false 永远关闭 > 控制器级开关 controllerLevelSSD / 注解 ServerSideDiff=true /
+// 同步选项 ServerSideApply=true（其语义已取代废弃的 Structured-Merge Diff）。
 // shouldUseServerSideDiff returns whether Server-Side Diff should be used for
 // the given application. It is enabled by the controller-level flag, the
 // `ServerSideDiff=true` compare-option annotation, or the `ServerSideApply=true`
@@ -1221,6 +1359,15 @@ func shouldUseServerSideDiff(app *v1alpha1.Application, controllerLevelSSD bool)
 		(app.Spec.SyncPolicy != nil && app.Spec.SyncPolicy.SyncOptions.HasOption("ServerSideApply=true"))
 }
 
+// targetsMatchCachedDiff 用于「revision 变了但目标内容可能没变」时，判断能否复用已缓存的服务端 Diff：
+// 仅当 targets 与 lives 数量一致、每个目标序列化后的 JSON 与缓存条目中的 TargetState 完全相等（target 为 nil 时
+// 以 live 兜底并用 "null" 比对）时才返回 true。安全边界：涉及 Secret（且群组为空的核心 Secret）时直接返回 false，
+// 因为缓存的 Secret 内容经过脱敏（masked），无法据此确认目标未变。
+//
+// [学习思考] 服务端 Diff 缓存以「目标对象 JSON 完全相等」为复用条件，并把带 target 的 Secret 一律判为不匹配。
+// 这种基于内容哈希式比对的复用策略，在「目标未变但集群 OpenAPI schema/默认值/准入 webhook 变化」「revision 变化但
+// 目标一致」「缓存的 TargetState 被脱敏或截断」等场景下，可能引入陈旧 diff 吗？为何只对 Secret 设硬性 false？
+// 提示：缓存来自 appstatecache（ResultTargetState 掩码）；SSD 结果依赖集群侧 dry-run 语义；思考无法在缓存键中表达的因素。
 // targetsMatchCachedDiff reports whether every target is identical to the target stored with its
 // cached diff. Secrets are stored masked, so an app with a target Secret never matches.
 func targetsMatchCachedDiff(cachedDiff []*v1alpha1.ResourceDiff, targets, lives []*unstructured.Unstructured) bool {
@@ -1325,6 +1472,11 @@ func formatSyncWarningResources(warned []*v1alpha1.ResourceResult) string {
 	return summary
 }
 
+// useDiffCache 决定本次 Diff 是否可以复用缓存，按「由廉价到昂贵」顺序短路判定：
+// noCache、sync 状态 Unknown、用户显式请求 refresh、状态过期（SSD 例外，允许软过期仍用缓存以降低 API 压力）、
+// manifestInfos 与 sources 数量不一致、revision 变化（SSD 例外，此时再调用 targetsMatchCache 二次确认）、
+// spec/ComparedTo 不一致（specEqualsCompareTo）。
+// 该顺序保证 targetsMatchCache（序列化比对，较贵）只在其它条件都通过后才执行。
 // useDiffCache will determine if the diff should be calculated based
 // on the existing live state cache or not. When the revision changed with server-side diff,
 // it calls targetsMatchCache last, after the cheaper checks.
@@ -1499,6 +1651,8 @@ func nilIfEmpty[T string | []string](v T) any {
 	return v
 }
 
+// NewAppStateManager 构造 AppStateManager 实现，把 controller 启动时装配好的依赖与运行参数注入 appStateManager。
+// 返回接口类型；其中 repoErrorCache 零值可用（sync.Map），无需在此显式初始化。
 // NewAppStateManager creates new instance of AppStateManager
 func NewAppStateManager(
 	db db.ArgoDB,
@@ -1538,6 +1692,17 @@ func NewAppStateManager(
 	}
 }
 
+// isSelfReferencedObj（方法版）判定 live 对象是否确实由本 Application 管理，用于阻止「追踪标签/注解被误复制到
+// 其他对象」导致的误 prune 或误统计：
+//   - live 为 nil 直接返回 true；trackingMethod 为 label（信息不足）时也返回 true（无法判定即保守认为受管）；
+//   - 有 target(config) 时，优先用「期望态」构造 AppInstanceValue 再与 live 比对——这样 API Group 升级时
+//     （如 extensions/Ingress -> networking.k8s.io/Ingress）仍能以新 Group 匹配；
+//   - 无 target 时，反向解析 live 上的追踪标识（GetAppInstance）再自比对；解析失败也保守返回 true。
+//
+// [学习思考] 该函数在「追踪方法为 label」或「无法解析 live 追踪信息」时选择保守返回 true（视作受管对象）。
+// 这种「保守放行」在误 prune 与漏 prune（孤儿残留）之间偏向哪一侧？若有人把某应用的追踪注解误贴到别的资源上，
+// 两个分支（有/无 config）分别如何判定？namespace 为空的特例在 isSelfReferencedObj(obj, aiv) 中为何被放行？
+// 提示：list 中的 RequiresPruning = targetObj == nil && liveObj != nil && isSelfReferencedObj；集群级对象无 namespace。
 // isSelfReferencedObj returns whether the given obj is managed by the application
 // according to the values of the tracking id (aka app instance value) annotation.
 // It returns true when all of the properties of the tracking id (app name, namespace,

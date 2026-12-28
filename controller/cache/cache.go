@@ -1,5 +1,23 @@
 package cache
 
+// 【文件导读】
+// 1）架构定位：本文件属于 Argo CD 3.8.0 应用控制器（controller）的“阶段 3B：Controller 多集群实时状态缓存管理”，
+//    对应主链路 A/B：为每个受管目标集群维护一个 gitops-engine 的 ClusterCache 实例，负责按分片过滤集群、按需建立连接与预热、
+//    把 Argo CD 的全局配置（资源健康覆盖、tracking 方式、ignoreResourceUpdates、manifest 压缩、默认 CA bundle 等）下发给集群缓存，
+//    并把集群侧的资源变更事件转换为 Application 的重新入队通知。
+// 2）核心结构体/接口/入口速览：
+//    - LiveStateCache：controller 访问实时集群状态的统一接口（GetClusterCache、GetManagedLiveObjs、IterateHierarchyV2、GetVersionsInfo 等）。
+//    - liveStateCache：接口默认实现，持有 clusters（server → ClusterCache）、cacheSettings 与读写锁 lock；hosts 为节点/Pod 索引缓存。
+//    - getCluster / getSyncedCluster：按 server 懒创建并登记 ClusterCache（双检锁 + 分片校验），再通过 EnsureSynced 等待首次同步完成。
+//    - invalidate / applyCacheSettings / invalidateClustersUsingDefaultCABundle / dropClusterCache：配置、默认 CA 或集群定义变化时让受影响缓存失效重连。
+//    - handleResourceUpdated / appsToNotify / appsManagingCRD：集群缓存的资源事件 → 计算需通知的 Application → 回调 onObjectUpdated 触发重新入队。
+//    - Run / handleAddEvent / handleModEvent / handleDeleteEvent：监听集群配置，维护本分片内集群缓存的生命周期。
+// 3）上下游关系：上游由 controller/appcontroller.go 通过 NewLiveStateCache 注入 db.ArgoDB、Application informer、SettingsManager、
+//    集群分片 clusterSharding 与 onObjectUpdated 回调；下游调用 gitops-engine clustercache（NewClusterCache / Invalidate / EnsureSynced /
+//    GetManagedLiveObjs / IterateHierarchyV2）、controller/sharding 分片判定、util/settings 读取配置，以及 controller/cache/hosts.go 维护节点索引。
+// 4）阅读建议：先读 LiveStateCache 接口与 liveStateCache 结构体，再读 getCluster → getSyncedCluster（建连与同步），
+//    然后读 GetManagedLiveObjs / IterateHierarchyV2（查询路径），最后读 handleResourceUpdated 与 handleModEvent / Run（失效与生命周期）。
+
 import (
 	"bytes"
 	"context"
@@ -185,6 +203,15 @@ func (c ClusterCacheConfig) Validate() error {
 	return errors.Join(errs...)
 }
 
+// 核心接口：LiveStateCache
+// 职责：controller 层访问“各目标集群实时状态”的门面，隔离 gitops-engine clustercache 的实现细节与 controller 的配置、分片、缓存策略。
+// 约定：
+//   - 读方法大多接收 *appv1.Cluster（而非仅 server 字符串），因为按需建连时需要集群的 REST 配置、Namespaces、ClusterResources 等字段；
+//   - 除 GetClustersInfo / UpdateShard / Run / Init 外，读操作通常经由 getSyncedCluster 保证缓存至少完成一次同步后才返回。
+//
+// 实现见下方 liveStateCache；测试中可使用 controller/cache/mocks 下的 MockLiveStateCache。
+// [学习思考] ① 接口读方法普遍接收 *appv1.Cluster 并隐式触发首次同步（EnsureSynced）：集群不可达时调用方会被阻塞或直接报错。
+// 这种“读操作带建连副作用”的设计，对上层超时控制、重试策略和并发读有什么影响？提示：对比把“建连/同步”与“查询”拆成两个显式阶段。
 type LiveStateCache interface {
 	// Returns k8s server version
 	GetVersionsInfo(server *appv1.Cluster) (string, []kube.APIResourceInfo, error)
@@ -310,6 +337,18 @@ type cacheSettings struct {
 	clusterCABundle []byte
 }
 
+// 核心结构体：liveStateCache
+// 职责：LiveStateCache 的默认实现，按集群 server 维度管理 ClusterCache 实例及其失效/重建。
+// 关键字段与并发不变量：
+//   - clusters：server → clustercache.ClusterCache。lock 只保护“map 本身的读写与增删”，单个 ClusterCache 内部的资源索引与同步
+//     由 gitops-engine 自己的锁保护；因此持 lock 时不应做网络请求或等待同步等重操作。
+//   - cacheSettings：最近一次加载的全局缓存配置（tracking 方式、健康覆盖、ignoreResourceUpdates、manifest 存储/压缩、默认 CA bundle 等），
+//     由 Init 初始化、watchSettings 监听热更新；读取方需持 RLock 拷贝后再使用，避免读到正在被替换的结构。
+//   - hosts：与 clusters 一一对应的节点/Pod 索引（见 hosts.go），集群缓存被失效、重建或删除时必须同步清空，否则会返回脏的调度信息。
+//
+// 约定：对外回调（如 onObjectUpdated）和 ClusterCache 方法调用都在释放 c.lock 之后执行，避免锁顺序反转与长时间持锁。
+// [学习思考] ② 锁粒度：lock 只保护 clusters/hosts 两个 map，单个集群内部状态由各 ClusterCache 自行加锁。
+// 这种“外层薄锁 + 内层按集群加锁”的分层相比一把全局大锁有什么收益与风险？提示：思考 GetClustersInfo 为何要先拷贝 map 再逐个查询。
 type liveStateCache struct {
 	db                   db.ArgoDB
 	appInformer          cache.SharedIndexInformer
@@ -614,6 +653,21 @@ func isTransientNetworkErr(err error) bool {
 	return false
 }
 
+// 核心方法：getCluster / getSyncedCluster
+// 职责：按 cluster.Server 查找已有 ClusterCache；不存在时在写锁内完成：分片校验（canHandleCluster）→ 读取 settings
+// （resourceCustomLabels、RespectRBAC）→ 用默认 CA bundle 修正集群定义并构建 rest.Config → 把 ClusterCacheConfig 中的
+// 分页大小/页缓冲/列表信号量/重试/批量事件处理参数以及资源信息填充回调组装为 clustercache.UpdateSettingsFunc，
+// 调用 clustercache.NewClusterCache 创建实例，并注册 OnResourceUpdated / OnEvent / OnProcessEventsHandler / OnRelistDrift 回调，
+// 最后登记到 clusters 与 hosts。
+// 并发与状态：
+//   - 双检锁：先 RLock 快速命中，未命中再 Lock 复查，减少常规查询的写锁竞争；代价是多个集群的首次建连被串行化在同一把写锁内。
+//   - 非本分片集群直接返回错误；任何建连失败都不会写入 clusters（失败不缓存），下次调用会重新完整建连。
+//   - populateResourceInfoHandler 在建连之后由集群缓存内部调用，会重新 RLock 读取最新的 cacheSettings，
+//     因此资源元信息（健康、AppName、manifestHash）始终按当前配置计算，而非建连时刻的旧配置。
+//
+// getSyncedCluster 在 getCluster 之后调用 EnsureSynced 等待首次 list/watch 同步完成，并把错误包装后返回给调用方。
+// [学习思考] ③ 双检锁把所有集群的冷启动都串行在同一把写锁内；若几十个集群同时冷启动，这里会不会成为瓶颈？
+// 同时“建连失败不落缓存”在集群持续不可达时会让每次查询都重复建连，你会如何在“缓存失败结果”和“重试退避”之间权衡？
 func (c *liveStateCache) getCluster(cluster *appv1.Cluster) (clustercache.ClusterCache, error) {
 	c.lock.RLock()
 	clusterCache, ok := c.clusters[cluster.Server]
@@ -743,6 +797,17 @@ func (c *liveStateCache) getSyncedCluster(server *appv1.Cluster) (clustercache.C
 	return clusterCache, nil
 }
 
+// 核心方法：invalidate / invalidateClustersUsingDefaultCABundle / dropClusterCache
+// 职责：全局配置变化时同步失效各集群缓存。
+//   - invalidate：先加锁更新 c.cacheSettings 并克隆 clusters 快照，解锁后逐个调用 ClusterCache.Invalidate(settings...)；
+//     refreshRESTConfigs 为 true 时，会从 db 重新读取依赖默认 CA bundle 的集群并重建 rest.Config（附带 SetConfig），失败则 dropClusterCache；
+//     最后对所有 hosts 条目重置为空索引。
+//   - invalidateClustersUsingDefaultCABundle：只处理依赖默认 CA bundle 的集群，逐个重建 rest.Config 并仅失效这些集群。
+//   - dropClusterCache：先 Invalidate 释放 watch，再在写锁内以“指针相等”为条件删除 clusters/hosts 中的同一实例。
+//
+// 注意：先快照再解锁遍历，避免持锁期间调用外部组件；dropClusterCache 的指针比较用于防止误删并发期间已被替换的新缓存实例。
+// [学习思考] ④ 如果去掉 dropClusterCache 中 `c.clusters[server] == cluster` 的判断，在并发场景下会误删什么？
+// 提示：考虑失效或 CA bundle 刷新期间，handleModEvent / getCluster 已为同一 server 创建了新实例的情况。
 func (c *liveStateCache) invalidate(cacheSettings cacheSettings, refreshRESTConfigs bool) {
 	log.Info("invalidating live state cache")
 	c.lock.Lock()
@@ -879,6 +944,11 @@ func (c *liveStateCache) IsNamespaced(server *appv1.Cluster, gk schema.GroupKind
 	return clusterInfo.IsNamespaced(gk)
 }
 
+// 核心方法：IterateHierarchyV2
+// 职责：从给定的一组资源 key 出发，遍历这些资源自身及其所有子孙资源（基于 ownerReferences 层级），
+// 把每个资源转换为 appv1.ResourceNode 并附带所属应用名，交给回调 action；action 返回 false 时中止该分支的继续遍历。
+// 细节：asResourceNode 依赖 namespaceResources 解析父节点引用并构造信息；getApp 沿 owner 链递归（带环检测）结合资源上的
+// tracking 标签/注解推断所属应用。调用前同样经由 getSyncedCluster 确保缓存已同步。
 func (c *liveStateCache) IterateHierarchyV2(server *appv1.Cluster, keys []kube.ResourceKey, action func(child appv1.ResourceNode, appName string) bool) error {
 	clusterInfo, err := c.getSyncedCluster(server)
 	if err != nil {
@@ -905,6 +975,14 @@ func (c *liveStateCache) GetNamespaceTopLevelResources(server *appv1.Cluster, na
 	return res, nil
 }
 
+// 核心方法：GetManagedLiveObjs
+// 职责：在目标集群缓存中查找与 targetObjs（应用期望清单）对应的 live 资源对象，是 diff/同步计算“期望 vs 实际”差异的入口。
+// 关键点：isManaged 回调会在 ClusterCache 持有其缓存锁期间对每个候选资源执行，所以只做轻量比较：
+// 用 a.InstanceName(controller 命名空间) 与资源预计算好的 ResourceInfo.AppName 比较，判断该 live 资源是否归属当前应用实例
+// （同名 Application 在不同命名空间中的实例名不同）。
+// [学习思考] ⑤ 归属判断依赖 populateResourceInfoHandler 在建连/更新时按 tracking 方式预先算好的 AppName，且回调运行在缓存锁内。
+// 如果用户修改了 tracking 方式或 application instance label，已有缓存里的 AppName 何时才会更新？这期间 GetManagedLiveObjs 会不会误判？
+// 提示：追踪 cacheSettings.trackingMethod / appInstanceLabelKey 的变化如何经 applyCacheSettings → invalidate 生效。
 func (c *liveStateCache) GetManagedLiveObjs(destCluster *appv1.Cluster, a *appv1.Application, targetObjs []*unstructured.Unstructured) (map[kube.ResourceKey]*unstructured.Unstructured, error) {
 	clusterInfo, err := c.getSyncedCluster(destCluster)
 	if err != nil {
@@ -925,6 +1003,20 @@ func (c *liveStateCache) GetVersionsInfo(server *appv1.Cluster) (string, []kube.
 	return clusterInfo.GetServerVersion(), clusterInfo.GetAPIResources(), nil
 }
 
+// 核心方法：handleResourceUpdated / appsToNotify / appsManagingCRD
+// 职责：作为每个 ClusterCache 的 OnResourceUpdated 回调，把底层资源增删改事件转换为“哪些 Application 需要重新入队”。
+// 处理链路：
+//
+//	1）从 newRes/oldRes 中取 ObjectReference（删除事件只有 oldRes，新增事件只有 newRes）；
+//	2）开启 ignoreResourceUpdates 且新旧资源都存在时，skipResourceUpdate 依据 ResourceInfo（信息、镜像、健康、网络、manifest 哈希）
+//	   过滤掉对应用无影响的热更新（如仅 status/annotation 抖动），避免无意义的重复比对；
+//	3）appsToNotify 分别从新旧资源解析所属应用：根节点优先标记为 true；解析不到应用且变更对象是 CRD 时，
+//	   通过 appInformer 的 ManagedCRDIndex 按 CRD 名反查所有在被管资源中列出该 CRD 的应用（再校验 destination server）；
+//	4）调用注入的 onObjectUpdated 回调，由上层把应用加入刷新队列。
+//
+// [学习思考] ⑥ 同一个应用可能因 newRes/oldRes（例如 ownerReferences 变化）或 CRD 反查被多次命中，但最终只是入队一次；
+// 真正要担心的是反向问题：哪些资源变更会“无主”而无人被通知？如果 CRD 变更解析出了应用但 server 写法不一致（末尾斜杠、名称 vs URL），
+// 会造成什么后果？提示：看 appsToNotify 为空且非 CRD 的分支，以及 appsManagingCRD 里的 TrimRight 和 server 比较逻辑。
 func (c *liveStateCache) handleResourceUpdated(server string, newRes *clustercache.Resource, oldRes *clustercache.Resource, namespaceResources map[kube.ResourceKey]*clustercache.Resource) {
 	var ref corev1.ObjectReference
 	if newRes != nil {
@@ -1058,6 +1150,19 @@ func (c *liveStateCache) Init() error {
 	return nil
 }
 
+// 核心方法：Run / handleAddEvent / handleModEvent / handleDeleteEvent
+// 职责：liveStateCache 的生命周期驱动与按分片维护集群缓存。
+//   - Run：启动 watchSettings 协程订阅 settings 变化；用 RetryUntilSucceed 持续调用 db.WatchClusters 监听集群增删改事件；
+//     ctx 结束后对全部缓存执行一次 invalidate。
+//   - handleAddEvent：先把集群登记进 clusterSharding，再判断是否属于本分片；本分片负责且尚无缓存时按需预热
+//     （只有存在指向该集群的 Application 才异步 getSyncedCluster，避免为闲置集群白白 list/watch）。
+//   - handleModEvent：若集群已漂移出本分片，则 Invalidate 并删除缓存；若 Config / Namespaces / ClusterResources 变化，
+//     或 RefreshRequestedAt 晚于上次缓存同步时间，则组装 UpdateSettings 调用 Invalidate、重置 hosts 并异步 EnsureSynced；
+//     原本不在缓存中但新进入本分片的集群按需预热。
+//   - handleDeleteEvent：从分片与缓存表移除并 Invalidate 释放 watch。
+//
+// 安全/扩展不变量：分片过滤保证同一集群只由负责它的 controller 副本持有一份 watch/cache，避免重复 list/watch 压垮 kube-apiserver；
+// 所有 Invalidate 都在释放 c.lock 之后执行，且 Invalidate 后可立即被下次读请求重新触发 EnsureSynced，状态机无需显式“已断开”标记。
 // Run watches for resource changes annotated with application label on all registered clusters and schedule corresponding app refresh.
 func (c *liveStateCache) Run(ctx context.Context) error {
 	go c.watchSettings(ctx)

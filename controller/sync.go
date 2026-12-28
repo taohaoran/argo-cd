@@ -1,5 +1,44 @@
 package controller
 
+// 【文件导读】
+//
+// 1) 定位：本文件属于学习阶段 3B（Application 同步编排桥接层），是主链路 B
+//    「Controller -> gitops-engine SyncContext」的核心桥接实现。它把 Application 的
+//    同步请求（OperationState + SyncOperation）、CompareAppState 得到的差异/协调结果、
+//    以及 AppProject / 目标集群（Cluster）上下文，组装成 gitops-engine 的 sync.SyncContext，
+//    驱动真正的资源同步/终止，并把结果转换回 Application 的 OperationState。
+//
+// 2) 核心入口与函数速览：
+//    - SyncAppState：同步总入口。依次完成 syncId 生成、SyncWindow 拦截、CompareAppState、
+//      共享资源/错误条件检查、目标集群与 REST 配置解析、impersonation 注入、
+//      SyncOpt 选项组装（Prune/Replace/SSA/PruneLast/Validate/RespectIgnoreDifferences 等）、
+//      SyncContext 初始化与 Sync/Terminate 执行、结果回写 OperationState、写同步历史。
+//    - newSyncOperationResult / NewOperationState：OperationState 与 SyncOperationResult 的构造与兜底。
+//    - normalizeTargetResources / getMergePatch / applyMergePatch / restoreNonIgnoredFields：
+//      RespectIgnoreDifferences=true 时，用 live 中被忽略字段的值回填 target，并撤销
+//      patchStrategy:"replace" 带来的连带覆盖/丢失/新增（且显式剔除 status 字段）。
+//    - validateSyncPermissions：SyncContext 的权限校验回调，检查项目 allow/deny 列表与目标命名空间。
+//    - syncWindowPreventsSync：SyncWindow 是否阻止本次同步（Terminating 阶段不被窗口阻塞）。
+//    - delayBetweenSyncWaves：挂到 gitops-engine 的 wave 间人工延迟回调（环境变量可调）。
+//    - applyDiffImpersonationConfig / getServerSideDiffDryRunApplier / getOpenAPISchemaResolver：
+//      为服务端 diff（dry-run apply）复用与同步一致的 impersonation 身份，并提供 OpenAPI schema 解析器。
+//
+// 3) 上下游调用关系：
+//    - 上游：controller 的 Application 调谐链路（appStateManager 在对比/同步流程中调用
+//      SyncAppState），以及 appcontroller 的 operation 处理逻辑。
+//    - 下游：CompareAppState（util/argo/diff 等）、settingsMgr（是否启用 impersonation / tracking 等）、
+//      目标集群 Cluster REST 配置、gitops-engine 的 sync.NewSyncContext / Sync / Terminate / GetState、
+//      persistRevisionHistory。
+//    - 跨模块契约：SyncContext 通过 SyncOpt 回调（权限校验、健康检查覆盖、资源过滤、
+//      wave hook、命名空间修改等）反向调用本文件及 controller 的相关能力，通过 GetState 回传
+//      最终 Phase/Message/各资源结果。
+//
+// 4) 建议阅读顺序：先读 SyncAppState 掌握「校验 -> 选项组装 -> 执行 -> 回写」主干，
+//    再读 validateSyncPermissions 与 syncWindowPreventsSync 两个安全/时机边界，
+//    随后按需读 normalizeTargetResources 与 delayBetweenSyncWaves，最后读结果构造辅助函数。
+//
+// 提示：SyncAppState 无返回值，所有失败都通过改写 state.Phase/state.Message 表达，
+// 阅读每个 return 分支时请留意它属于 OperationError（不可继续）还是 OperationFailed 等语义差异。
 import (
 	"context"
 	"encoding/json"
@@ -47,6 +86,8 @@ const (
 
 // getOpenAPISchemaResolver returns a new resolver that fetches the OpenAPI schemas of the given
 // cluster on demand. Use one per operation.
+// getOpenAPISchemaResolver 从 liveStateCache 的集群缓存中取出目标集群的 OpenAPI schema 解析器。
+// 每次操作单独取一个，用于按需查询 CRD 等类型的 patch 元数据。
 func (m *appStateManager) getOpenAPISchemaResolver(server *v1alpha1.Cluster) (kube.OpenAPISchemaResolver, error) {
 	cluster, err := m.liveStateCache.GetClusterCache(server)
 	if err != nil {
@@ -59,6 +100,8 @@ func (m *appStateManager) getOpenAPISchemaResolver(server *v1alpha1.Cluster) (ku
 // interface that provides functionality to dry run apply kubernetes resources. Returns a
 // cleanup function that must be called to remove the generated kube config for this
 // server.
+// getServerSideDiffDryRunApplier 返回用于服务端 diff 的 dry-run applier（内部走 kubectl 实现），
+// 并注入与同步路径一致的 impersonation 配置；返回的 cleanup 必须在操作结束后调用，用于清理临时 kubeconfig。
 func (m *appStateManager) getServerSideDiffDryRunApplier(cluster *v1alpha1.Cluster, project *v1alpha1.AppProject, app *v1alpha1.Application) (gitopsDiff.KubeApplier, func(), error) {
 	rawConfig, err := cluster.RawRestConfig()
 	if err != nil {
@@ -84,6 +127,10 @@ func (m *appStateManager) getServerSideDiffDryRunApplier(cluster *v1alpha1.Clust
 // found, enforcement causes the diff to fail rather than silently fall back to the
 // controller credential (the dry-run apply is authorized by the API server as a patch,
 // so falling back would require the standing cluster credential to hold patch authority).
+// applyDiffImpersonationConfig 按 AppProject 的 destinationServiceAccounts 推导出要 impersonate 的
+// ServiceAccount，并写入 REST Config 的 Impersonate 字段，使服务端 diff 的 dry-run apply 与真实同步
+// 使用同一身份。若启用了强制 impersonation 但未匹配到 SA，则直接报错，避免静默回退到 controller 身份；
+// 非强制模式下允许回退到 controller 的 ServiceAccount。
 func (m *appStateManager) applyDiffImpersonationConfig(config *rest.Config, project *v1alpha1.AppProject, app *v1alpha1.Application, destCluster *v1alpha1.Cluster) error {
 	logEntry := log.WithFields(applog.GetAppLogFields(app))
 
@@ -118,6 +165,7 @@ func (m *appStateManager) applyDiffImpersonationConfig(config *rest.Config, proj
 	return nil
 }
 
+// NewOperationState 用给定的 Operation 初始化一个处于 Running 阶段的 OperationState，并记录开始时间。
 func NewOperationState(operation v1alpha1.Operation) *v1alpha1.OperationState {
 	return &v1alpha1.OperationState{
 		Phase:     common.OperationRunning,
@@ -126,6 +174,10 @@ func NewOperationState(operation v1alpha1.Operation) *v1alpha1.OperationState {
 	}
 }
 
+// newSyncOperationResult 在 OperationState 尚无 SyncResult 时做兜底初始化：
+// 若 SyncOperation 显式指定了 Source/Sources 则采用它，否则回退到 Application.Spec 的源；
+// Revision/Revisions 先沿用操作请求中的（可能还是分支名或 HEAD 等模糊值），
+// 待 CompareAppState 解析出具体 commit SHA 后会在 SyncAppState 中回写覆盖。
 func newSyncOperationResult(app *v1alpha1.Application, op v1alpha1.SyncOperation) *v1alpha1.SyncOperationResult {
 	syncRes := &v1alpha1.SyncOperationResult{}
 
@@ -149,6 +201,33 @@ func newSyncOperationResult(app *v1alpha1.Application, op v1alpha1.SyncOperation
 	return syncRes
 }
 
+// SyncAppState 是 Application 同步/终止操作的总入口（主链路 B 的桥接核心）。
+//
+// 职责与流程：
+//   - 生成 syncId 并校验 Operation.Sync 非空；必要时用 newSyncOperationResult 补齐 SyncResult。
+//   - SyncWindow 拦截：若窗口禁止同步且当前不是 Terminating，则记录消息并直接返回（终止请求不受窗口限制）。
+//   - 调用 CompareAppState 得到差异/协调结果；把解析出的具体 commit SHA 回写进 SyncResult.Revision(s)，
+//     以便中断后恢复时仍指向同一版本。
+//   - 校验共享资源（FailOnSharedResource=true）与 ComparisonError/InvalidSpecError 条件，不满足则终止操作。
+//   - 解析目标集群、RawRestConfig/RESTConfig（包一层 metrics transport）、resourceOverrides，并换算
+//     PrunePropagationPolicy、客户端 apply 迁移 manager、trackingMethod、installationID。
+//   - 按是否启用 impersonation 推导并注入要模拟的 ServiceAccount（强制模式未匹配则报错）。
+//   - 选项组装：把 SyncOperation 的 SyncOptions/SyncStrategy/Resources/DryRun 等翻译成一组 sync.SyncOpt，
+//     包括日志/健康覆盖/权限校验回调/资源过滤回调/初始状态无状态恢复/wave hook 延迟/PruneLast/
+//     ApplyOutOfSyncOnly/Replace/SSA/客户端迁移/PruneConfirmed/SkipDryRunOnMissingResource/CreateNamespace 等。
+//   - 若 RespectIgnoreDifferences=true，先用 normalizeTargetResources 把 live 中被忽略字段的值回填到 target。
+//   - 通过 sync.NewSyncContext 创建上下文（defer cleanup），Terminating 调 Terminate(ctx)，否则调 Sync(ctx)；
+//     用 GetState 取回最终 Phase/Message/各资源结果，并逐条做消息增强后回写到 state.SyncResult.Resources。
+//   - 非 DryRun、未限定单资源、且成功时调用 persistRevisionHistory 记录同步历史。
+//
+// 状态与副作用：本函数无返回值、无显式锁；它直接原地修改传入的 *v1alpha1.OperationState（Phase/Message/
+// SyncResult 等），并依赖调用方在合适时机持久化 Application 状态；同时持有 SyncContext 的 cleanup 资源、
+// 可能通过 impersonation 改写 REST 配置、可能触发 history 持久化。
+//
+// [学习思考] SyncAppState 在操作中途失败（例如 CompareAppState 之后某步报错）直接 return 时，
+// 会遗留 Syncing 中的状态吗？结合「state.Phase 由调用方持久化」「syncId 每次重新生成」
+// 「SyncResult.Resources 先置 nil 再重写」这几点，思考：中断后重试/恢复时如何保证不重复执行或漏记结果？
+// 提示：关注 state.Phase 的初值与最终一次性赋值、GetState 的输出，以及 Terminating 分支走 Terminate 的语义。
 func (m *appStateManager) SyncAppState(ctx context.Context, app *v1alpha1.Application, project *v1alpha1.AppProject, state *v1alpha1.OperationState) {
 	ctx, span := tracer.Start(ctx, "controller.SyncAppState")
 	setAppTraceAttrs(span, app)
@@ -492,6 +571,22 @@ func (m *appStateManager) SyncAppState(ctx context.Context, app *v1alpha1.Applic
 //   - applies normalization to the target resources based on the live resources
 //   - copies ignored fields from the matching live resources: apply normalizer to the live resource,
 //     calculates the patch performed by normalizer and applies the patch to the target resource
+// normalizeTargetResources 在 RespectIgnoreDifferences=true 时改写目标资源（target），
+// 使同步应用时不会覆盖掉用户在 ignoreDifferences 中声明忽略的 live 字段：
+//  1. 先把 live 与 target 一起做 diff.Normalize 归一化；
+//  2. 对每对 live/target 计算「归一化后的 live -> 原始 live」的合并补丁（忽略差异字段在归一化时被剥离，
+//     因此差值正好代表被忽略字段的 live 值）；
+//  3. 把该补丁应用到归一化后的 target 上，得到 patchedTarget；
+//  4. 显式移除 status 字段，避免 SSA 下 controller 成为 status 的共享字段管理者（冻结过期 status）；
+//  5. 调用 restoreNonIgnoredFields 撤销因 patchStrategy:"replace" 原子替换父字段而误伤的非忽略字段。
+// 补丁元数据优先用内置 Kubernetes scheme 的 Go 结构推断，CRD 等则回退到 OpenAPI schemaResolver。
+// 返回与 reconciliationResult.Live 等长的 patchedTargets 切片。
+//
+// [学习思考] 为什么要在打补丁前把 live 和 normalizedLive 的 `status` 字段都删掉？若不删，
+// 在服务端 apply（ArgoCDSSAManager）下会对哪些资源（特别是自定义 status 子资源之外的资源）
+// 造成难以自愈的状态冻结？另外，若 GetOpenAPISchemaResolver 失败时直接报错 vs 退化为 JSON merge patch，
+// 在正确性与可用性之间该如何取舍？
+// 提示：思考 field manager 共享所有权、target 与 live 两侧语义对齐、以及 CRD 无 Go struct 时的元数据来源。
 func normalizeTargetResources(schemaResolver kube.OpenAPISchemaResolver, cr *comparisonResult) ([]*unstructured.Unstructured, error) {
 	// Normalize live and target resources (cleaning or aligning them)
 	normalized, err := diff.Normalize(cr.reconciliationResult.Live, cr.reconciliationResult.Target, cr.diffConfig)
@@ -579,6 +674,8 @@ func normalizeTargetResources(schemaResolver kube.OpenAPISchemaResolver, cr *com
 
 // getMergePatch calculates and returns the patch between the original and the
 // modified unstructures.
+// getMergePatch 计算 original -> modified 的补丁：有 patch 元数据时走三路策略合并补丁，
+// 否则退化为 RFC 6902/7386 风格的 JSON merge patch。
 func getMergePatch(original, modified *unstructured.Unstructured, lookupPatchMeta strategicpatch.LookupPatchMeta) ([]byte, error) {
 	originalJSON, err := original.MarshalJSON()
 	if err != nil {
@@ -596,6 +693,8 @@ func getMergePatch(original, modified *unstructured.Unstructured, lookupPatchMet
 }
 
 // applyMergePatch will apply the given patch in the obj and return the patched unstructure.
+// applyMergePatch 按可用信息选择补丁方式（内置类型用策略合并、仅元数据用 LookupPatchMeta 合并、
+// 否则用 JSON merge patch），并将结果解码为 Unstructured 对象。
 func applyMergePatch(obj *unstructured.Unstructured, patch []byte, versionedObject any, meta strategicpatch.LookupPatchMeta) (*unstructured.Unstructured, error) {
 	originalJSON, err := obj.MarshalJSON()
 	if err != nil {
@@ -649,6 +748,11 @@ func applyMergePatch(obj *unstructured.Unstructured, patch []byte, versionedObje
 // for that field (the normalizer left it alone). For live-only keys (pass 2),
 // a key is non-ignored if it exists in normalizedLive (the normalizer did not
 // strip it from live).
+// restoreNonIgnoredFields 并行遍历 patched / original(target) / normalizedTarget / normalizedLive，
+// 修复 patchStrategy:"replace" 把父字段当整体原子替换带来的三类连带伤害：
+// 覆盖（非忽略值被 live 值替换）、丢失（live 缺少时误删 key）、新增（live 独有的非忽略 key 泄漏进来）。
+// 判定「非忽略」的依据：normalizedTarget == originalTarget（normalizer 未触碰该字段）；
+// live 独有 key 则以是否存在于 normalizedLive 判定。递归进入 map 字段。
 func restoreNonIgnoredFields(patched, original, normalizedTarget, normalizedLive map[string]any) {
 	// Pass 1: restore non-ignored fields that were overwritten or dropped.
 	for key, originalVal := range original {
@@ -694,6 +798,8 @@ func restoreNonIgnoredFields(patched, original, normalizedTarget, normalizedLive
 // hasSharedResourceCondition will check if the Application has any resource that has already
 // been synced by another Application. If the resource is found in another Application it returns
 // true along with a human readable message of which specific resource has this condition.
+// hasSharedResourceCondition 检查 Application 状态条件中是否存在「共享资源警告」
+// （目标资源已被其他 Application 同步），返回是否存在及对应可读消息，供 FailOnSharedResource 判定使用。
 func hasSharedResourceCondition(app *v1alpha1.Application) (bool, string) {
 	for _, condition := range app.Status.Conditions {
 		if condition.Type == v1alpha1.ApplicationConditionSharedResourceWarning {
@@ -711,6 +817,15 @@ func hasSharedResourceCondition(app *v1alpha1.Application) (bool, string) {
 // Note, this is not foolproof, since a proper fix would require the CRD record
 // status.observedGeneration coupled with a health.lua that verifies
 // status.observedGeneration == metadata.generation
+// delayBetweenSyncWaves 是挂到 gitops-engine 的 SyncWaveHook 回调：在非最后一个 wave 结束后
+// 人为 sleep 一段时间（默认 2 秒，可由环境变量 ARGOCD_SYNC_WAVE_DELAY 覆盖），
+// 给其他控制器留出响应 spec 变化并更新 status 的时间，避免 Argo CD 过早基于旧对象评估健康度、
+// 导致 hook 提前触发。注意它是阻塞式同步 sleep，且并非完备方案（理想做法需结合 observedGeneration）。
+//
+// [学习思考] 在 wave 之间做固定 sleep 是一种「用时间换一致性」的启发式折中：
+// 它如何影响大应用同步的总耗时与超时预算？若同时有多个 Application 并发同步，这种全局 sleep
+// 会带来什么资源/吞吐问题？有没有更确定性的替代方案（例如等待 status.observedGeneration 追平 generation）？
+// 提示：关注回调传入的 finalWave 与 wave 序号参数被忽略这一点，以及阻塞 goroutine 的代价。
 func delayBetweenSyncWaves(_ common.SyncPhase, _ int, finalWave bool) error {
 	if !finalWave {
 		delaySec := 2
@@ -725,6 +840,14 @@ func delayBetweenSyncWaves(_ common.SyncPhase, _ int, finalWave bool) error {
 	return nil
 }
 
+// syncWindowPreventsSync 判断当前 Application 是否被其 SyncWindow 阻止同步：
+// 根据 Operation 是否由人工发起（isManual）和操作开始时间（operationStartTime），
+// 调用窗口的 CanSync。窗口规则本身出错时也按「阻止同步」处理（fail-closed）。
+// 注意：调用方对 Terminating 阶段需跳过该拦截，否则一个已不被窗口允许的操作将永远无法终止。
+//
+// [学习思考] 为什么 CanSync 既要传入 isManual 又要传入 operationStartTime，而不是只看「当前时刻」？
+// 若一个长耗时同步跨越了窗口边界，或窗口规则解析出错，fail-closed 与 fail-open 分别会带来什么后果？
+// 提示：结合「窗口允许人工手动同步 vs 仅允许自动同步」的语义，以及 Terminating 绕过的必要性来思考。
 func syncWindowPreventsSync(app *v1alpha1.Application, proj *v1alpha1.AppProject) (bool, error) {
 	window := proj.Spec.SyncWindows.Matches(app)
 	isManual := false
@@ -748,6 +871,16 @@ func syncWindowPreventsSync(app *v1alpha1.Application, proj *v1alpha1.AppProject
 // allow/deny lists and destination rules. It returns an error if the API resource info is nil
 // (preventing a nil-pointer panic), if the resource's group/kind is not permitted, or if
 // the resource's namespace is not an allowed destination.
+// validateSyncPermissions 作为 SyncContext 的权限校验回调，在真正 apply 每个资源前执行：
+//  - APIResource 信息为 nil 时直接报错（防止后续 nil 解引用 panic，也属于 fail-closed）；
+//  - 校验资源 Group/Kind/Name 是否被 AppProject 的 allow/deny 规则允许；
+//  - 对命名空间级资源，再校验其命名空间是否在项目允许的目标范围内（其中项目集群查找由回调注入）。
+// 返回首个不通过的错误，nil 表示放行。
+//
+// [学习思考] 权限校验放在 SyncContext 逐资源回调中，而非一开始一次性全量校验，意味着什么？
+// 当权限被中途撤销、或目标命名空间/集群动态变化时，哪种策略能更快阻止越权 apply？
+// 另一方面，这种「逐个回调」的设计对并发安全与错误聚合有什么隐含要求？
+// 提示：结合 SyncContext 可能并发 apply 多个资源、以及 getProjectClusters 的去缓存查询来看。
 func validateSyncPermissions(
 	project *v1alpha1.AppProject,
 	destCluster *v1alpha1.Cluster,
