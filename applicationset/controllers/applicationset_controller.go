@@ -14,6 +14,32 @@ limitations under the License.
 
 package controllers
 
+// 【文件导读】
+// 本文件位于 Argo CD 3.8.0 的 applicationset 控制器包，是学习阶段 5（ApplicationSet 控制器主调谐循环）的核心入口，
+// 对应主链路 D：Watch ApplicationSet/Secret/Cluster -> 调用 Generators 产出参数矩阵 -> Template 渲染 ->
+// ProgressiveSync / Create / Update / Delete Application。
+//
+// 核心结构体与入口函数速览：
+//   - ApplicationSetReconciler：控制器依赖聚合体（client、Scheme、Generators 映射、Renderer、ArgoDB、
+//     ProgressiveSyncManager、并发度与保留字段配置等），实现 Reconcile 与 progressivesync.Dependencies。
+//   - Reconcile：单次调谐主循环——删除保护 -> 状态迁移 -> 生成期望 Application -> 校验 -> 渐进式同步编排 ->
+//     按 SyncPolicy 创建/更新/删除 -> 回写 Resources 状态与 Conditions -> 计算 RequeueAfter。
+//   - validateGeneratedApplications：校验名称非空且唯一、AppProject 存在、目标集群可解析。
+//   - createOrUpdateInCluster / createInCluster：以 errgroup 限流并发执行 create-or-update，保留外部注解、标签、
+//     finalizer，并设置 OwnerReference。
+//   - deleteInCluster：删除不再由生成器产出的 Application（含目标集群失效时摘除 finalizer 的防卡死处理）。
+//   - SetupWithManager / shouldRequeueForApplication(Set)：注册 Watch、字段索引与事件过滤，抑制无意义重入。
+//   - setApplicationSetStatusCondition / updateResourcesStatus / setAppSetApplicationStatus：状态子资源回写与冲突重试。
+//
+// 上下游调用关系：
+//   - 上游：controller-runtime Manager 依据 SetupWithManager 注册的 Watch/事件触发 Reconcile；
+//     Secret/Cluster 事件由同包 clusterSecretEventHandler 转换为 ApplicationSet 调谐请求。
+//   - 下游：template.GenerateApplications 调用 generators 与 utils.Renderer 生成 Application；
+//     progressivesync.Manager 负责 RollingSync 波次推进；最终通过 controller-runtime client 写入集群。
+//
+// 建议阅读顺序：先看 ApplicationSetReconciler 结构体，再从 Reconcile 主循环自上而下阅读，
+// 随后进入 validateGeneratedApplications、createOrUpdateInCluster、deleteInCluster 与事件过滤函数。
+
 import (
 	"context"
 	"errors"
@@ -91,6 +117,15 @@ var defaultPreservedAnnotations = []string{
 	argov1alpha1.AnnotationKeyHydrateTimestamp,
 }
 
+// ApplicationSetReconciler 是 ApplicationSet 控制器的依赖与配置聚合体：内嵌 controller-runtime client，
+// 持有 Generator 注册表、模板渲染器、ArgoDB、事件记录器、Progressive Sync 管理器以及命名空间/保留字段/并发度等
+// 运行参数；同时实现 progressivesync.Dependencies 接口，供渐进式同步读取集群与策略信息。
+// 状态不变量：Reconciler 本身可视为无状态（会在 MaxConcurrentReconciles 下被并发调用），调谐状态全部落在
+// ApplicationSet 的 spec/status 与生成的 Application 对象上，因此同一对象可能被并发或重复调谐，实现必须幂等。
+//
+// [学习思考] Reconciler 允许同一 ApplicationSet 被多个 worker 并发调谐，而 ProgressiveSyncManager、Metrics 等
+// 字段却是共享指针，这里依赖什么机制避免波次状态错乱？若去掉乐观锁或调大并发度，最先暴露的竞态会出现在哪一步？
+// 提示：观察 status 回写的 RetryOnConflict、finalizer/refresh 注解的 MergeFromWithOptimisticLock 以及 RequeueAfter。
 // ApplicationSetReconciler reconciles a ApplicationSet object
 type ApplicationSetReconciler struct {
 	client.Client
@@ -118,6 +153,20 @@ type ApplicationSetReconciler struct {
 
 var _ progressivesync.Dependencies = (*ApplicationSetReconciler)(nil)
 
+// Reconcile 是 ApplicationSet 的单次调谐主循环（学习阶段 5 / 主链路 D）：
+//  1) 读取 ApplicationSet，处理 DeletionTimestamp：按删除策略决定是否摘除生成 Application 的 OwnerReference，
+//     必要时按 Reverse 顺序执行反向删除，最后移除 ResourcesFinalizer；
+//  2) 迁移旧版 status、按需补齐 finalizer；
+//  3) 调用 template.GenerateApplications 生成期望 Application 列表（参数矩阵 + 模板渲染）；
+//  4) validateGeneratedApplications 做结构校验，并由 ProgressiveSyncManager 计算本轮可同步的 appSyncMap；
+//  5) 按 SyncPolicy（create-only / upsert-only / 含删除等）执行 createOrUpdateInCluster / createInCluster / deleteInCluster；
+//  6) 重新列举集群内 Application，回写 Resources 状态与 Conditions，清理刷新注解，计算 RequeueAfter。
+// 返回值：校验/生成类失败不返回 err 而是返回 RequeueAfter（controller-runtime 才会尊重 RequeueAfter），
+// 其它 API 错误直接返回 err 交给限速队列重试；panic 由 defer recover 兜底并转为 error。
+//
+// [学习思考] 生成失败与校验失败都返回 nil error + RequeueAfter，而不是返回 error 让 workqueue 指数退避，
+// 这两种重试路径在触发条件与退避策略上有什么差别？若生成错误也直接返回 err，会产生什么副作用？
+// 提示：对比 controller-runtime 的 Result.RequeueAfter 与错误限速队列，以及注释中“外部资源变化可提前唤醒”的前提。
 // +kubebuilder:rbac:groups=argoproj.io,resources=applicationsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=argoproj.io,resources=applicationsets/status,verbs=get;update;patch
 
@@ -625,6 +674,14 @@ func (r *ApplicationSetReconciler) setApplicationSetStatusCondition(ctx context.
 	return nil
 }
 
+// validateGeneratedApplications 校验本轮生成的全部期望 Application：名称必须非空且在同一 ApplicationSet 内唯一
+// （不支持 generateName，因为后续调谐按 name 对账），引用的 AppProject 必须存在于控制面命名空间，目标集群必须
+// 能被 ArgoDB 解析。返回按 app.QualifiedName() 索引的单应用错误 map 以及可能导致整体中止的基础设施错误；
+// 调用方据此只把无错误的 validApps 写入集群，同时把校验失败写入 Conditions。
+//
+// [学习思考] 为什么单个 Application 的校验失败只记入 errorsByApp 并跳过该应用，而不让整个 ApplicationSet 调谐失败？
+// 这种“部分成功”语义结合 deleteInCluster 传入全量 generatedApplications（而非 validApps）时，一致性含义是什么？
+// 提示：思考一个应用从“校验失败”变为“生成器不再产出”时，最终会被当作期望对象保留还是被清理。
 // validateGeneratedApplications uses the Argo CD validation functions to verify the correctness of the
 // generated applications.
 func (r *ApplicationSetReconciler) validateGeneratedApplications(ctx context.Context, desiredApplications []argov1alpha1.Application, applicationSet argov1alpha1.ApplicationSet) (map[string]error, error) {
@@ -664,6 +721,11 @@ func (r *ApplicationSetReconciler) validateGeneratedApplications(ctx context.Con
 	return errorsByApp, nil
 }
 
+// getMinRequeueAfter 汇总所有生成器自报的周期性重调谐间隔并取最小正值；当开启 Progressive Sync 时，还会把
+// RefreshGracePeriod 的剩余等待时间纳入，保证处于等待中的波次能被及时唤醒复查（宽限期已过则至少 1 秒后复查）。
+//
+// [学习思考] 多个生成器返回不同周期时，控制器选择“最小值”而不是各自调度独立定时器，这对调谐放大
+// （reconcile amplification）与多生成器交错时的正确性有何影响？提示：每次调谐都会重新生成全量应用并走一遍写集群路径。
 func (r *ApplicationSetReconciler) getMinRequeueAfter(applicationSet *argov1alpha1.ApplicationSet) time.Duration {
 	var res time.Duration
 	for _, requestedGenerator := range applicationSet.Spec.Generators {
@@ -715,6 +777,14 @@ func appControllerIndexer(rawObj client.Object) []string {
 	return []string{owner.Name}
 }
 
+// SetupWithManager 向 controller-runtime Manager 注册 ApplicationSet 控制器：为 Application 建立
+// ".metadata.controller" 字段索引（按 OwnerReference 反查归属的 ApplicationSet），监听 ApplicationSet 本身及
+// 其拥有的 Application，并把 Secret 事件经 clusterSecretEventHandler 转换为调谐请求；同时注入
+// MaxConcurrentReconciles 与自定义限速器，并用 ignoreNotAllowedNamespaces 过滤未授权命名空间的事件。
+//
+// [学习思考] Secret Watch 并不直接映射到固定对象，而由 clusterSecretEventHandler 转换，这如何在 cluster generator
+// 的响应实时性与“无关 Secret 变更引发无效调谐”之间取舍？提示：结合 ApplicationSetNamespaces 过滤以及该处理器
+// 内部的命名空间/标签判断一起阅读。
 func (r *ApplicationSetReconciler) SetupWithManager(mgr ctrl.Manager, enableProgressiveSyncs bool, maxConcurrentReconciliations int, rateLimiterCfg *ratelimiter.AppControllerRateLimiterConfig) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.TODO(), &argov1alpha1.Application{}, ".metadata.controller", appControllerIndexer); err != nil {
 		return fmt.Errorf("error setting up with manager: %w", err)
@@ -748,6 +818,17 @@ func resolveRateLimiterConfig(cfg *ratelimiter.AppControllerRateLimiterConfig) *
 	return cfg
 }
 
+// createOrUpdateInCluster 将期望 Application 以“存在则更新、不存在则创建”的方式写入集群：
+//   - 每次调谐只构建一次 IgnoreDifferences 配置，供该 ApplicationSet 下所有 Application 复用；
+//   - 用 errgroup.SetLimit(concurrency) 控制并发，单个应用失败不中断其它应用，但错误按应用名排序后返回
+//     字典序最小者（firstAppError），保持与串行实现一致的确定性结果；
+//   - 写入前 NormalizeApplicationSpec 避免与 application controller 反复“打架”；
+//   - 更新时保留 PreservedFields、全局保留项、defaultPreservedAnnotations 及默认 finalizer（前缀匹配），
+//     并透传 Operation 以支持触发同步，最后通过 SetControllerReference 设置 OwnerReference 作为归属与级联删除依据。
+//
+// [学习思考] 为什么保留字段必须在 mutate 回调里读取集群中的旧对象，而不能直接用 generatedApp 覆盖？
+// 前缀匹配 finalizer、以及“保留注解但不保留资源状态”的边界分别保护了哪些跨组件协作？提示：查看
+// defaultPreservedAnnotations 注释中提到的 API server / application controller / notifications 写入方。
 // createOrUpdateInCluster will create / update application resources in the cluster.
 // - For new applications, it will call create
 // - For existing application, it will call update
@@ -878,6 +959,8 @@ func (r *ApplicationSetReconciler) createOrUpdateInCluster(ctx context.Context, 
 	return firstAppError(appErrors)
 }
 
+// createInCluster 用于 SyncPolicy 不允许更新（如 create-only）的场景：先列出集群中已归属的 Application，
+// 仅把期望列表中尚不存在的应用交给 createOrUpdateInCluster 创建；已存在的应用既不改 spec 也不补写字段。
 // createInCluster will filter from the desiredApplications only the application that needs to be created
 // Then it will call createOrUpdateInCluster to do the actual create
 func (r *ApplicationSetReconciler) createInCluster(ctx context.Context, logCtx *log.Entry, applicationSet argov1alpha1.ApplicationSet, desiredApplications []argov1alpha1.Application) error {
@@ -915,6 +998,13 @@ func (r *ApplicationSetReconciler) getCurrentApplications(ctx context.Context, a
 	return current.Items, nil
 }
 
+// deleteInCluster 清理“集群中存在但本轮期望列表里不存在”的 Application（调用方传入全量 generatedApplications，
+// 因此校验失败但仍被生成的应用不会被误删）。删除前检查目标集群是否仍有效，若无效则先摘除 Argo CD 资源 finalizer，
+// 避免 Application 因无法访问目标集群而永久 Terminating（Argo CD #5817）。同样以 errgroup 限流并发并汇总确定性错误。
+//
+// [学习思考] 防误删保护依赖哪些不变量？若生成器临时返回空列表（例如外部数据源短暂故障却未返回 error），这里会
+// 发生什么，SyncPolicy 的 AllowDelete 与 Progressive Sync 的反向删除顺序各自承担哪一层保护？提示：结合 Reconcile 中
+// create/update 先于 delete 的顺序，以及 utils.DefaultPolicy 的决策链思考。
 // deleteInCluster will delete Applications that are currently on the cluster, but not in appList.
 // The function must be called after all generators had been called and generated applications
 func (r *ApplicationSetReconciler) deleteInCluster(ctx context.Context, logCtx *log.Entry, applicationSet argov1alpha1.ApplicationSet, desiredApplications []argov1alpha1.Application) error {
@@ -1328,6 +1418,10 @@ func getApplicationOwnsHandler(enableProgressiveSyncs bool) predicate.Funcs {
 	}
 }
 
+// shouldRequeueForApplication 是 Application 更新事件的过滤器：仅当 ApplicationSet 实际拥有的字段（spec、注解、
+// 标签、finalizer）发生变化，或在开启 Progressive Sync 时健康/同步状态、操作阶段发生变化，才返回 true 触发重调谐；
+// 开启 Progressive Sync 时注解比较放宽为全量比较，因为刷新注解的清除是波次推进的唤醒信号。这样可避免
+// application controller 对 status 等字段的写回引发 ApplicationSet 反复自触发，形成反馈风暴。
 // shouldRequeueForApplication determines when we want to requeue an ApplicationSet for reconciling based on an owned
 // application change
 // The applicationset controller owns a subset of the Application CR.
@@ -1446,6 +1540,9 @@ func getApplicationSetOwnsHandler(enableProgressiveSyncs bool) predicate.Funcs {
 	}
 }
 
+// shouldRequeueForApplicationSet 判断 ApplicationSet 自身更新是否需要重调谐：比较 spec、标签、finalizer、
+// DeletionTimestamp 以及（Progressive Sync 下的）ApplicationStatus；刷新注解从有到无的变化被显式忽略，
+// 避免控制器自己清除刷新注解后再次触发调谐，而新添加刷新注解则会触发重入。
 // shouldRequeueForApplicationSet determines when we need to requeue an applicationset
 func shouldRequeueForApplicationSet(appSetOld, appSetNew *argov1alpha1.ApplicationSet, enableProgressiveSyncs bool) bool {
 	if appSetOld == nil || appSetNew == nil {
