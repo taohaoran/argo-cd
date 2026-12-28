@@ -1,5 +1,26 @@
 package server
 
+// 【文件导读】
+// 定位：本文件是 Argo CD 3.8.0 服务端进程（argocd-server）的总装与启动入口，
+// 属于学习阶段 4（API Server 启动、gRPC/HTTP 复用、中间件与路由装配），
+// 对应主链路 C：UI/CLI/Webhook 请求先进入 ArgoCDServer 装配出的 HTTP/gRPC 入口，
+// 经过认证、RBAC、日志、Panic 恢复、Tracing 等拦截器链后，分发到各业务 gRPC Service、
+// grpc-gateway（HTTP/JSON 转 gRPC）、GraphQL/UI 静态资源、Dex 代理、Webhook 与 Swagger。
+// 核心速览：
+//   - ArgoCDServer / ArgoCDServerOpts：进程级单例容器，持有配置、Informer/Lister、RBAC Enforcer、
+//     SessionManager、SettingsManager、缓存、静态资源与优雅退出状态；ArgoCDServerOpts 为 cmd 传入的启动参数。
+//   - Listen / Init / Run：Listen 创建主端口、Metrics 端口监听器并建立 grpc-gateway 回环 gRPC 连接；
+//     Init 启动各 Informer；Run 装配并并发启动 gRPC Server、HTTP Server、Metrics、Dex 等并处理优雅停机。
+//   - newGRPCServer：组装 gRPC 拦截器链（Tracing、指标、日志、Panic 恢复、认证、敏感方法审计等）并注册全部服务。
+//   - ArgoCDServiceSet / newArgoCDServiceSet：集中实例化各领域 gRPC Service（application、cluster、project、session 等）。
+//   - newHTTPServer：装配 HTTP 层路由与中间件（handlerSwitcher、grpc-gateway、gRPC-Web、/terminal、
+//     extensions、Webhook、Dex、Swagger、CLI 下载、UI 静态资源、压缩、Content-Type 校验、No-Cache、追踪）。
+//   - Authenticate / getClaims / getToken：统一认证入口，校验 JWT、处理 token 续期 Cookie、提取 RBAC claims。
+//   - handlerSwitcher / bug21955Workaround：按 URL/Content-Type 分发到不同 Handler，并兼容转义 URL 路径。
+// 上下游：本文件由 cmd/main.go（argocd-server）调用 NewServer → Listen → Init → Run 驱动；
+// 向下依赖 server/* 各业务 Service、server/rbacpolicy、util/session、util/settings、util/oidc、util/webhook 等。
+// 建议阅读顺序：ArgoCDServer 结构体 → NewServer → Listen → Run → newGRPCServer → ArgoCDServiceSet →
+// newHTTPServer → Authenticate。
 import (
 	"bytes"
 	"context"
@@ -186,6 +207,14 @@ func init() {
 	settings_util.ConfigureGoClientFeatures()
 }
 
+// 【结构导读】ArgoCDServer：argocd-server 进程的核心聚合对象，嵌入启动参数 Opts 与 ApplicationSetOpts，
+// 并持有运行期依赖：SettingsManager/SessionManager/RBAC Enforcer、Application/AppProject/ApplicationSet/
+// Cluster/ConfigMap/Secret 等 Informer 与 Lister、ArgoDB、OIDC ClientApp、Redis 用户状态存储、扩展管理器等。
+// 并发与状态不变量：terminateRequested/available 用 atomic.Bool 表达生命周期状态；
+// stopCh 接收终止信号；indexDataInit（sync.Once）+ indexData/indexDataErr 缓存 index.html 改写结果；
+// gatewayToken 用于识别本进程 grpc-gateway 经 localhost 回环转发的请求，防止把普通回环客户端误判为网关流量。
+// [学习思考] 为什么 gatewayToken 必须按进程随机生成并与元数据一起校验，而不能仅凭来源 IP 为 127.0.0.1 就信任？
+// 提示：本机还可能存在 sidecar 代理或其他回环客户端，仅靠 IP 无法区分请求是否由自家 grpc-gateway 转发。
 // ArgoCDServer is the API server for Argo CD
 type ArgoCDServer struct {
 	ArgoCDServerOpts
@@ -327,6 +356,14 @@ func initializeDefaultProject(opts ArgoCDServerOpts) error {
 	return err
 }
 
+// 【函数导读】NewServer：构造 ArgoCDServer 的工厂入口，不启动网络监听，只完成依赖装配：
+// 初始化 SettingsManager/默认 Project、创建 Cluster/AppProject/Application/ApplicationSet Informer 与 Lister、
+// 配置 RBAC Enforcer、SessionManager、OIDC ClientApp、用户状态存储、扩展管理器及指标注册等。
+// 当配置了 ApplicationNamespaces（集群级 watch）时，会通过 namespace filter transform 在对象进入
+// Informer 缓存前过滤掉未允许命名空间的 Application/ApplicationSet，避免越权对象落入本进程缓存。
+// [学习思考] 在 Informer 缓存层做命名空间过滤，相比在每个业务 Service 内查询时再过滤，在一致性、
+// 内存占用与配置热更新方面各有什么取舍？如果 ApplicationNamespaces 运行期变更，应如何使缓存生效？
+// 提示：过滤发生在 watch/transform 阶段，配置变更通常需要重新创建或同步 Informer，且要防止旧缓存残留。
 // NewServer returns a new instance of the Argo CD API server
 func NewServer(ctx context.Context, opts ArgoCDServerOpts, appsetOpts ApplicationSetOpts) *ArgoCDServer {
 	settingsMgr := settings_util.NewSettingsManager(ctx, opts.KubeClientset, opts.Namespace)
@@ -542,6 +579,12 @@ func startListener(host string, port int) (net.Listener, error) {
 	return conn, realErr
 }
 
+// 【函数导读】Listen：创建主监听端口与 Metrics 监听端口，并预先建立 grpc-gateway 到本机 gRPC 端口的
+// 客户端连接（GatewayConn）。若启用 TLS，则复用服务端 TLS 配置（InsecureSkipVerify=true，因为目标是本机
+// 监听器）建立凭据；否则使用 insecure 凭据。返回前若后续步骤失败会关闭已打开的主监听器，避免 FD 泄漏。
+// [学习思考] grpc-gateway 通过 localhost 回环连接自家 gRPC Server，本质上是"自己调自己"。
+// 在 TLS、认证、source IP 日志与连接池方面，这种设计会引入哪些隐患或成本？为什么仍选择回环 dial 而不是进程内直调？
+// 提示：回环连接复用了完整的 gRPC 拦截器链与协议语义，但需处理自签证书、网关来源识别与额外连接开销。
 func (server *ArgoCDServer) Listen() (*Listeners, error) {
 	mainLn, err := startListener(server.ListenHost, server.ListenPort)
 	if err != nil {
@@ -591,6 +634,14 @@ func (server *ArgoCDServer) Init(ctx context.Context) {
 	go server.secretInformer.Run(ctx.Done())
 }
 
+// 【函数导读】Run：argocd-server 的运行主流程。装配 OIDC、RN、Session、RBAC、gRPC/HTTP Server、Metrics、
+// Dex、通知与 Webhook 等组件并注册到 cmux 复用的监听器上，随后阻塞等待 stopCh 信号或 ctx 取消，
+// 触发 Shutdown 完成优雅关闭（带超时控制）。panic 兜底会记录堆栈、置 terminateRequested 并调用 Shutdown。
+// 注意 GracefulRestartSignal 与普通 SIGINT/SIGTERM 的区分：前者不标记 terminateRequested，以便平滑重启。
+// [学习思考] Run 里的 graceful shutdown 采用 context 超时 + WaitGroup 等待所有子 Server 退出；
+// 若某个组件长时间不返回，超时后进程直接退出可能丢失哪些在途请求或状态写入？信号触发的优雅重启与
+// 强制终止如何影响多副本滚动升级期间的长连接（gRPC watch、WebSocket terminal）？
+// 提示：关注 Shutdown 超时、在途 gRPC stream、Informer 停止时机以及 terminateRequested 的语义差异。
 // Run runs the API Server
 // We use k8s.io/code-generator/cmd/go-to-protobuf to generate the .proto files from the API types.
 // k8s.io/ go-to-protobuf uses protoc-gen-gogo, which comes from gogo/protobuf (a fork of
@@ -976,6 +1027,14 @@ func (*healthServer) AuthFuncOverride(ctx context.Context, _ string) (context.Co
 	return ctx, nil
 }
 
+// 【函数导读】newGRPCServer：构建 gRPC Server 实例，核心是拦截器链的装配顺序：
+// 指标（prometheus）、Panic 恢复（recovery）、日志（logging）、认证（grpc_auth，委托 ArgoCDServer.Authenticate）、
+// 敏感方法审计/追踪等；同时设置收发消息上限、连接超时与 keepalive 策略，并注册健康检查与反射服务。
+// 安全不变量：recovery 必须位于认证与业务处理之外，确保任何 handler panic 都被兜底而不致崩溃；
+// healthServer 通过 AuthFuncOverride 豁免认证以支持 LB 探活；sensitiveMethods 标记会记录审计日志的高危 RPC。
+// [学习思考] 拦截器链的先后顺序直接决定安全与可观测性：如果把认证放在日志或 recovery 之前/之后，
+// 分别会出现什么后果（未认证请求是否可观测、认证内部 panic 是否被恢复、panic 堆栈是否泄露给客户端）？
+// 提示：对照 grpc-middleware 链式顺序从外到内执行，并考虑指标维度是否会包含未经认证的流量。
 func (server *ArgoCDServer) newGRPCServer(prometheusRegistry *prometheus.Registry) (*grpc.Server, application.AppResourceTreeFn) {
 	var serverMetricsOptions []grpc_prometheus.ServerMetricsOption
 	if enableGRPCTimeHistogram {
@@ -1077,6 +1136,12 @@ func (server *ArgoCDServer) newGRPCServer(prometheusRegistry *prometheus.Registr
 	return grpcS, server.serviceSet.AppResourceTreeFn
 }
 
+// 【结构导读】ArgoCDServiceSet：各领域 gRPC Service 的集中容器，由 newArgoCDServiceSet 一次性实例化并注入
+// ArgoCDServer 的共享依赖（RBAC Enforcer、DB、Cache、Informer/Lister、SettingsManager、RepoClientset 等），
+// 随后在 newGRPCServer 中逐一注册到 gRPC Server；同时暴露 AppResourceTreeFn 供 HTTP /terminal 等复用。
+// [学习思考] 所有 Service 共享同一个 RBAC Enforcer 与 Informer Lister，这对并发安全与权限一致性意味着什么？
+// 当某个 Service 需要按请求做额外鉴权（如 project role、application namespace 限制）时，职责应放在 Service
+// 还是统一拦截器？提示：区分"认证（你是谁）"与"授权（你能做什么）"，以及 RBAC policy 热更新时的生效边界。
 type ArgoCDServiceSet struct {
 	ClusterService        *cluster.Server
 	RepoService           *repository.Server
@@ -1250,6 +1315,20 @@ func registerSwaggerUI(mux *http.ServeMux, rootPath string, disableSwaggerUI boo
 
 // newHTTPServer returns the HTTP server to serve HTTP/HTTPS requests. This is implemented
 // using grpc-gateway as a proxy to the gRPC server.
+// 【函数导读】newHTTPServer：装配 HTTP(S) 入口的全部路由与中间件，是主链路 C 的 HTTP 网关层。
+// 路由分层（从外层分发到内层匹配）：
+//  1. handlerSwitcher 先按 URL 精确分发 /api/badge、/logout，再按 Content-Type 识别 gRPC-Web，其余落入 mux；
+//  2. /api/ 挂载 grpc-gateway（自定义 JSONMarshaler、Cookie 回写、可选 source IP 元数据、gzip、OTel 追踪、
+//     Content-Type 校验、No-Cache 头），业务 RPC 通过 gwmux 注册的回环 gRPC 连接转发；
+//  3. /terminal（WebSocket，内置认证中间件）、/api/webhook、Dex 代理与 OAuth2 回调、/download CLI 下载、
+//     /extensions.js、Swagger UI、健康检查，最后 "/" 兜底托管前端静态资源（支持 BaseHRef/RootPath 重写）。
+//
+// 安全边界：Content-Type 校验缓解 CSRF（为空时输出高危告警）；API 响应强制 no-cache 防止敏感数据被中间代理缓存；
+// 仅 /api/ 与 terminal 走显式认证中间件，Webhook 依赖签名校验，Dex 回调依赖 OAuth2 state。
+// [学习思考] 如果 mux.Handle("/", assetsHandler) 注册顺序提前，或者 Content-Type 校验被关闭，
+// 分别会暴露怎样的路由劫持/CSRF 风险？gRPC-Web 与 grpc-gateway 两条路径的认证是否一致？
+// 提示：http.ServeMux 按最长前缀匹配，"/" 是兜底；gRPC-Web 直接进 gRPC Server 由拦截器链认证，
+// 而 gateway 请求同样走拦截器链但需注意网关自带 token 与来源 IP 的信任边界。
 func (server *ArgoCDServer) newHTTPServer(ctx context.Context, port int, grpcWebHandler http.Handler, appResourceTreeFn application.AppResourceTreeFn, conn *grpc.ClientConn, metricsReg HTTPMetricsRegistry) *http.Server {
 	endpoint := fmt.Sprintf("localhost:%d", port)
 	mux := http.NewServeMux()
@@ -1648,6 +1727,13 @@ func replaceBaseHRef(data string, replaceWith string) string {
 	return baseHRefRegex.ReplaceAllString(data, replaceWith)
 }
 
+// 【函数导读】Authenticate：gRPC 认证拦截器的最终实现（供 grpc_auth 调用）。DisableAuth 时直接放行；
+// 否则通过 getClaims 从 gRPC metadata（Bearer token / Cookie）解析并校验 JWT，识别续期 token 场景并
+// 将 claims 与本进程网关 token 信息写入 context，供后续 RBAC 授权与 source IP 日志使用。
+// 失败时返回 Unauthenticated 错误，阻止请求进入业务 Service。
+// [学习思考] 认证与授权分离后，Authenticate 只负责"证明身份"并注入 claims；如果 token 在长连接
+// （如 watch stream）期间过期或被吊销，拦截器只在建连时校验一次，会带来什么问题？又应该如何兼顾性能与安全？
+// 提示：思考 gRPC stream 生命周期、JWT 无状态校验、登出黑名单/用户状态存储以及重新认证机制。
 // Authenticate checks for the presence of a valid token when accessing server-side resources.
 func (server *ArgoCDServer) Authenticate(ctx context.Context) (context.Context, error) {
 	var span trace.Span

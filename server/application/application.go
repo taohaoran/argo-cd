@@ -1,5 +1,31 @@
 package application
 
+// 【文件导读】
+// 1）定位：本文件是 Argo CD 3.8.0 中 Application gRPC 服务（api-server）的核心实现，属于学习阶段 4
+//    「Application gRPC API 实现：CRUD、Sync、Watch、Pod Logs/Exec」。对应主链路 C：
+//    用户请求（CLI/UI/API）-> gRPC Server 层 -> RBAC 鉴权（enf.Enforce）-> 读写 Application CRD，
+//    或经 repoClientset 转发 RepoServer 生成清单，或经目标集群的 rest.Config/k8s clientset
+//    执行日志、资源操作（GetResource/PatchResource/DeleteResource/RunResourceAction）。
+// 2）核心速览：
+//    - Server：服务状态容器，持有 appInformer/appLister/appBroadcaster、RBAC Enforcer、
+//      projectLock（AppProject 级别键锁）、cache、settingsMgr、repoClientset 等依赖。
+//    - NewServer：装配 Server，并返回 AppResourceTreeFn（即 s.getAppResources）供其他服务复用资源树。
+//    - RBAC 取应用入口：getAppEnforceRBAC / getApplicationEnforceRBACInformer（走缓存）/
+//      getApplicationEnforceRBACClient（直连 API，保证一致性）。
+//    - CRUD 入口：List / Get / Create / Update / UpdateSpec / Patch / Delete。
+//    - 校验与写入：validateAndNormalizeApp（规范 + 项目权限 + 仓库清单校验）、validateAndUpdateApp、
+//      updateApp（冲突重试乐观锁）、waitSync（等 informer 追上）。
+//    - 事件流：Watch（订阅 appBroadcaster，按资源版本去重并按 RBAC 过滤）。
+//    - 同步链路：Sync / resolveSourceRevisions / Rollback / TerminateOperation。
+//    - 资源与观测：ResourceTree / WatchResourceTree / ManagedResources / GetResource / PatchResource /
+//      DeleteResource / PodLogs / ListResourceEvents / ListLinks。
+// 3）上下游：上游为 pkg/apiclient/application 生成的 gRPC 接口与 server/server.go 路由；下游为
+//    pkg/client/clientset（Application CRD 读写）、gitops-engine（资源树/差异/健康）、
+//    util/rbac、util/argo（规范化与项目校验）、reposerver/apiclient（清单与元数据）、server/cache（缓存与广播）、
+//    util/settings（ConfigMap 配置），以及目标集群 clientset（Pod 日志、资源操作）。
+// 4）建议阅读起点：先看 Server 结构体与 NewServer 理解依赖装配，再读 getAppEnforceRBAC 系列掌握
+//    RBAC 边界，随后按 List -> Get -> Create -> Update/Patch -> Delete -> Watch -> Sync -> PodLogs 顺序。
+
 import (
 	"context"
 	"encoding/json"
@@ -99,6 +125,21 @@ var (
 	}
 )
 
+// [中文导读] Server 是 Application gRPC 服务的状态容器，本身不持有业务数据：
+//   - 读路径：appLister（深拷贝副本，供 Get/Patch 等）与 sharedAppLister（informer 原始对象，仅 List 使用）
+//     都来自 appInformer 的本地缓存，因此会有最终一致性延迟，必要时用 waitSync 或 client 直读兜底。
+//   - 写路径：appclientset 被包装为 deepCopyAppClientset，避免调用方（如 validateAndNormalizeApp 内的
+//     规范化或默认值填充）意外修改 lister 共享对象；projectLock 为按 AppProject 名称的读写键锁，
+//     用于在 AppProject 校验/写入期间阻止同项目的并发项目变更（写锁由 AppProject 服务持有）。
+//   - 鉴权：enf 为 Casbin RBAC Enforcer，所有 RPC 均先按 (resource, action, app.RBACName(ns)) 判定。
+//   - 协作：repoClientset 访问 RepoServer；cache 读写资源树与 managed-resources；settingsMgr 读 ConfigMap
+//     策略；auditLogger 写 K8s Event 审计；appBroadcaster 向 Watch 订阅者广播变更事件。
+//
+// [学习思考] 为什么 Server 同时需要 appLister（深拷贝）和 sharedAppLister（共享原对象），而 List 又声称
+//
+//	只做浅拷贝是安全的？如果某个新增 RPC 在拿到 List 结果后给 Status.Resources 赋了推断健康值，会发生什么？
+//	提示：留意 informer 缓存对象的共享可变性，以及 shallow copy 与切片/指针字段的关系。
+//
 // Server provides an Application service
 type Server struct {
 	ns                     string
@@ -126,6 +167,10 @@ type Server struct {
 	sharedAppLister applisters.ApplicationLister
 }
 
+// [中文导读] NewServer 装配 Application 服务：默认创建 appBroadcaster 并注册到 appInformer，
+// 以便把 Application 的 Create/Update/Delete 事件转发给 Watch 订阅者；同时把 appLister 与
+// appclientset 包装成深拷贝版本，sharedAppLister 保留原对象供 List 低开销路径使用。
+// 返回值第二项 AppResourceTreeFn（即 s.getAppResources）暴露给其他 server 组件（如 ApplicationSet 等）复用。
 // NewServer returns a new instance of the Application service
 func NewServer(
 	namespace string,
@@ -183,6 +228,19 @@ func NewServer(
 	return s, s.getAppResources
 }
 
+// [中文导读] getAppEnforceRBAC 是多数 RPC 的统一「取应用 + RBAC 鉴权」入口：
+//  1. 规范化 namespace（空则用 server 默认命名空间），先按资源名解析 AppProject；
+//  2. 若请求未指定 project，为避免「404 与 403 的差异泄露应用是否存在」，不存在的应用也返回
+//     permission denied 而非 NotFound；
+//  3. 若指定了 project，可区分项目不匹配与无权限，返回更明确的错误；
+//  4. 最后用 enf.Enforce 校验 (applications, action, app.RBACName(s.ns))，失败统一返回 PermissionDenied。
+//
+// 调用方通过 getApp 回调决定数据源（informer 缓存或 API client 直读），从而复用同一套鉴权逻辑。
+// [学习思考] 该函数刻意对「不存在」和「无权限」返回同样的错误，这对安全边界（防资源枚举）有什么价值？
+//
+//	反过来，如果 operator 需要排查为何调用方拿不到应用，你会在日志/审计里保留哪些可观测信号而仍不向调用方泄露？
+//	提示：对比 getAppProject 中的 vagueError 处理，以及 action 参数在日志中的使用。
+//
 // getAppEnforceRBAC gets the Application with the given name in the given namespace. If no namespace is
 // specified, the Application is fetched from the default namespace (the one in which the API server is running).
 //
@@ -304,6 +362,16 @@ func (s *Server) getApplicationEnforceRBACClient(ctx context.Context, action, pr
 	})
 }
 
+// [中文导读] List 的实现要点：
+// - 先用 selector 在 informer 缓存（sharedAppLister）上筛选，再按 name/projects/repo/names 过滤并按名称排序；
+// - 逐条过滤：跳过不在 enabledNamespaces 内的应用，并逐条执行 RBAC Get 判定（列表级权限不足时隐藏部分应用）；
+// - 字段投影（NewListProjection）只构建请求的字段，网关/客户端无需接收完整 Application；
+// - 返回的 ResourceVersion 取自 informer 的 LastSyncResourceVersion，便于客户端做后续 Watch 续传。
+// [学习思考] List 返回的 ResourceVersion 是 informer 的同步版本而非单个对象的版本，这对客户端
+//
+//	「List 后再 Watch」的一致性语义意味着什么？如果期间发生了 Create/Delete，客户端可能看到哪些窗口？
+//	提示：对比 Watch 中 sentVersion 的去重逻辑与 informer 的 resync/事件投递顺序。
+//
 // List returns list of applications
 func (s *Server) List(ctx context.Context, q *application.ApplicationQuery) (*v1alpha1.ApplicationList, error) {
 	selector, err := labels.Parse(q.GetSelector())
@@ -366,6 +434,18 @@ func (s *Server) List(ctx context.Context, q *application.ApplicationQuery) (*v1
 	return &appList, nil
 }
 
+// [中文导读] Create 的流程与安全不变量：
+//  1. RBAC Create 鉴权 -> 对目标 project 加 projectLock 读锁 -> 取 AppProject -> validateAndNormalizeApp
+//     （默认开启仓库校验，可通过 q.Validate=false 关闭）-> 校验命名空间是否启用；
+//  2. 强制清空 a.Operation，防止用户绕过 Sync API 直接注入 manifests 从而规避分支保护；
+//  3. 创建成功后记录审计事件并 waitSync 等待 informer 追上；
+//  4. 若资源已存在且 spec/labels/annotations/finalizers 完全一致则幂等返回现有对象；
+//     不一致时需 q.Upsert=true 且额外具备 Update 权限，走 updateApp 合并更新。
+//
+// [学习思考] 为什么 Create 的幂等判断要比较 finalizers 和 annotations，而不只比较 Spec？如果遗漏了某个
+//
+//	字段比较，Upsert 路径会发生什么（覆盖丢失）？提示：考虑声明式 GitOps 同步与并发更新场景。
+//
 // Create creates an application
 func (s *Server) Create(ctx context.Context, q *application.ApplicationCreateRequest) (*v1alpha1.Application, error) {
 	if q.GetApplication() == nil {
@@ -814,6 +894,17 @@ func (s *Server) GetManifestsWithFiles(stream application.ApplicationService_Get
 	return nil
 }
 
+// [中文导读] Get 的读一致性取舍：
+//   - 默认走 API client 直读（getApplicationEnforceRBACClient）而非 informer，原因是客户端常在 Watch 之后
+//     立刻 Get，需要看到不落后于 Watch 的结果；同时支持传入 resourceVersion 做条件读取；
+//   - 未指定 Refresh 时只补充推断健康（resourcesWithInferredHealth）即返回；
+//   - 指定 Normal/Hard Refresh 时，先订阅 appBroadcaster（带缓冲 channel，避免漏事件），再更新
+//     refresh 注解并等待事件收敛（带超时回退），对 sourceHydrator 应用还会附带 hydrate 注解。
+//
+// [学习思考] 为什么刷新流程要「先订阅广播、再触发刷新」？如果先触发再订阅，会出现哪种丢事件或超时？
+//
+//	提示：结合 buffered channel 容量 watchAPIBufferSize 与订阅过滤条件思考。
+//
 // Get returns an application by name
 func (s *Server) Get(ctx context.Context, q *application.ApplicationQuery) (*v1alpha1.Application, error) {
 	appName := q.GetName()
@@ -999,6 +1090,16 @@ func (s *Server) ListResourceEvents(ctx context.Context, q *application.Applicat
 	return serverevents.K8sEventListToAPIEventList(list), nil
 }
 
+// [中文导读] validateAndUpdateApp 汇总 Update/UpdateSpec/Patch 的公共写路径：
+// 先对「新 project」加 projectLock 读锁，再按 currentProject（旧项目）做 RBAC 取应用与鉴权，
+// 然后执行 validateAndNormalizeApp（其中若检测到跨项目迁移，还会要求调用方在新项目具备 Create、
+// 在旧项目具备 Update 权限），最后委托 updateApp 持久化。
+// Update 自身已对目标应用校验 Update 权限；这里的 second check 用于防止跨项目移动时的权限漂移。
+// [学习思考] 应用从 Project A 改到 Project B 时需要「旧项目 Update + 新项目 Create」，这是基于什么最小权限原则？
+//
+//	如果只校验新项目的 Update，攻击者能借应用迁移获得什么能力？
+//	提示：结合 RBAC 作用域（project/app 名称）与 AppProject 的资源白名单约束思考。
+//
 // validateAndUpdateApp validates and updates the application. currentProject is the name of the project the app
 // currently is under. If not specified, we assume that the app is under the project specified in the app spec.
 func (s *Server) validateAndUpdateApp(ctx context.Context, newApp *v1alpha1.Application, merge bool, validate bool, action string, currentProject string) (*v1alpha1.Application, error) {
@@ -1055,6 +1156,18 @@ func (s *Server) waitSync(app *v1alpha1.Application) {
 	logCtx.Warnf("waitSync failed: timed out")
 }
 
+// [中文导读] updateApp 是带乐观锁冲突重试的写入实现：
+//   - 使用 retry.RetryOnConflict(appUpdateBackoff)，冲突时通过 API client 重新 Get 最新对象，
+//     在其 Spec/Status 基础上重新套用本次修改，避免覆盖 controller 并发写入的 status；
+//   - 只改写 Spec、Labels/Annotations（merge=true 时用 collections.Merge 保留未提交项，否则整体替换）
+//     以及 Finalizers，绝不覆盖 Status（Status 由 controller 独占，api-server 通过子资源更新）；
+//   - 成功后写审计事件并 waitSync，缩小「写后读」的缓存延迟窗口。
+//
+// [学习思考] 冲突重试时为何要重新 Get 最新对象再「重放」修改，而不是简单重发第一次的 Update 请求？
+//
+//	提示：思考 resourceVersion 乐观锁、Status 子资源与 controller 高频回写导致的 lost update。
+//
+// 调用方：Update / Create(upsert) / Patch / UpdateSpec。
 func (s *Server) updateApp(ctx context.Context, app *v1alpha1.Application, newApp *v1alpha1.Application, merge bool) (*v1alpha1.Application, error) {
 	var res *v1alpha1.Application
 	firstAttempt := true
@@ -1138,6 +1251,10 @@ func (s *Server) UpdateSpec(ctx context.Context, q *application.ApplicationUpdat
 	return &a.Spec, nil
 }
 
+// [中文导读] Patch 支持 JSON Patch（RFC 6902，"json"/""）与 Merge Patch（RFC 7386，"merge"）：
+// 先以 Get 权限取出应用并对其副本序列化执行 patch，再以 Update 权限走 validateAndNormalizeApp；
+// 因此 Patch 同样会触发完整校验（项目权限、仓库清单校验、规范化），不能绕开 AppProject 约束。
+//
 // Patch patches an application
 func (s *Server) Patch(ctx context.Context, q *application.ApplicationPatchRequest) (*v1alpha1.Application, error) {
 	app, _, err := s.getApplicationEnforceRBACClient(ctx, rbac.ActionGet, q.GetProject(), q.GetAppNamespace(), q.GetName(), "")
@@ -1209,6 +1326,14 @@ func (s *Server) getAppProject(ctx context.Context, a *v1alpha1.Application, log
 	return nil, vagueError
 }
 
+// [中文导读] Delete 的关键步骤：
+//  1. 先按 Get 权限取应用并做识别，再按 Delete 权限校验；同时对项目加读锁；
+//  2. Cascade 关闭时不允许设置 propagationPolicy；Cascade 开启时按策略把对应 finalizer
+//     （background/foreground）打到对象上，由 controller 负责级联删除子资源；
+//  3. 若应用已在删除中（DeletionTimestamp != nil），跳过 finalizer patch（K8s 禁止给删除中的对象加 finalizer），
+//     但仍继续发起 Delete，保持 RPC 幂等；
+//  4. 显式非级联删除会移除级联 finalizer，避免 controller 误删下游资源。
+//
 // Delete removes an application and all associated resources
 func (s *Server) Delete(ctx context.Context, q *application.ApplicationDeleteRequest) (*application.ApplicationResponse, error) {
 	appName := q.GetName()
@@ -1303,6 +1428,17 @@ func (s *Server) isApplicationPermitted(selector labels.Selector, minVersion int
 	return true
 }
 
+// [中文导读] Watch 是 Application 事件订阅（服务端流式 RPC）：
+//   - 先解析 selector / project / name 过滤与 minVersion（resourceVersion 下界），并建字段投影；
+//   - 关键顺序：先 Subscribe 广播 channel，再 List 现有应用补发 ADDED 事件（resourceVersion 为空或
+//     单应用 Watch 时），避免「List 与 Subscribe 之间」的更新丢失导致客户端卡到超时；
+//   - sentVersion 记录已发送版本：缓存 List 可能比已缓冲事件更新，若事件 RV <= 已发版本则丢弃，防止客户端回退；
+//   - 每条事件经 isApplicationPermitted 再次做项目、名称、版本、命名空间、RBAC Get 过滤，无权应用静默不发送；
+//   - 必要时补推断健康（仅当投影保留 status.resources 时才查缓存，避免额外开销），最后经上下文取消退出。
+//
+// [学习思考] 如果在 Watch 循环里对每个事件名都记录版本（而不是只记录 List 时见过的名字），会有什么风险？
+//
+//	提示：长连接生命周期、map 内存增长，以及「informer 有序投递」这一前提。
 func (s *Server) Watch(q *application.ApplicationQuery, ws application.ApplicationService_WatchServer) error {
 	appName := q.GetName()
 	appNs := s.appNamespaceOrDefault(q.GetAppNamespace())
@@ -1400,6 +1536,14 @@ func (s *Server) Watch(q *application.ApplicationQuery, ws application.Applicati
 	}
 }
 
+// [中文导读] validateAndNormalizeApp 是 Create/Update/Patch 共用的写入前校验与规范化：
+//   - 多源应用要求 source.name 唯一；
+//   - 跨项目迁移时做双向 RBAC（新项目 Create + 旧项目 Update）并重新取新 AppProject；
+//   - 目的地集群必须可解析（GetDestinationCluster）；
+//   - validate=true 时调用 argo.ValidateRepo（经 RepoServer 渲染清单，校验仓库/路径/参数），
+//     若错误是 gRPC 取消/超时则保留原状态码，便于区分「仓库慢」与「spec 非法」；
+//   - 随后校验 AppProject 权限（组/kind/namespace 白名单）、managed-by-url 注解，最后 NormalizeApplicationSpec
+//     填充默认值（如 destination.server/name、syncPolicy 默认项等）。规范化后的 Spec 才写入。
 func (s *Server) validateAndNormalizeApp(ctx context.Context, app *v1alpha1.Application, proj *v1alpha1.AppProject, validate bool) error {
 	if app.GetName() == "" {
 		return errors.New("resource name may not be empty")
@@ -1722,6 +1866,10 @@ func (s *Server) DeleteResource(ctx context.Context, q *application.ApplicationR
 	return &application.ApplicationResponse{}, nil
 }
 
+// [中文导读] ResourceTree 先用 informer（getApplicationEnforceRBACInformer）做 RBAC 鉴权，
+// 再调用 s.getAppResources 生成应用资源树（可能命中 Redis 缓存或聚合目标集群实时状态）。
+// WatchResourceTree 则直接订阅 cache 中该应用资源树的变更通道，每次变化时读取最新树推送给客户端。
+// 性能提示：资源树构建成本高，读多写少场景依赖 server/cache 缓存，缓存重建由 controller 维护。
 func (s *Server) ResourceTree(ctx context.Context, q *application.ResourcesQuery) (*v1alpha1.ApplicationTree, error) {
 	a, _, err := s.getApplicationEnforceRBACInformer(ctx, rbac.ActionGet, q.GetProject(), q.GetAppNamespace(), q.GetApplicationName())
 	if err != nil {
@@ -2047,6 +2195,9 @@ func isMatchingResource(q *application.ResourcesQuery, key kube.ResourceKey) boo
 		(q.GetKind() == "" || q.GetKind() == key.Kind)
 }
 
+// [中文导读] ManagedResources 返回应用已纳管资源（来自 controller 写入 Redis 的 ResourceDiff 缓存），
+// 过滤掉 Hook 资源并按 name/namespace/group/kind 做局部匹配；若缓存未命中，通过 getCachedAppState
+// 触发按需刷新（内部会等待 controller 更新缓存），因此可能产生等待延迟。
 func (s *Server) ManagedResources(ctx context.Context, q *application.ResourcesQuery) (*application.ManagedResourcesResponse, error) {
 	a, _, err := s.getApplicationEnforceRBACInformer(ctx, rbac.ActionGet, q.GetProject(), q.GetAppNamespace(), q.GetApplicationName())
 	if err != nil {
@@ -2071,6 +2222,18 @@ func (s *Server) ManagedResources(ctx context.Context, q *application.ResourcesQ
 	return res, nil
 }
 
+// [中文导读] PodLogs 是服务端流式日志 RPC：
+//  1. 兼容旧字段 PodName（等价于 Kind=Pod + ResourceName）；解析 sinceSeconds/tailLines/untilTime/filter
+//     （filter 以 '!' 开头表示反向匹配）；
+//  2. 鉴权分两层：先对 Application 做 RBAC Get，再对资源 log 做 RBAC Get（rbac.ResourceLogs），
+//     避免仅因可见应用就能读取其所有命名空间日志；
+//  3. 从应用资源树筛选匹配的 Pod（getSelectedPods），受 MaxPodLogsToRender 上限保护，防止过大查询拖垮服务；
+//  4. 通过目标集群 rest.Config 直连 kubelet/pod 日志并按容器逐个流式写出，多 Pod 并发拉取后合并发送。
+//
+// [学习思考] 为什么访问 Pod 日志需要额外的 logs 资源级 RBAC 检查？如果只校验 applications 的 Get，
+//
+//	在多团队共享集群、应用运行在宿主命名空间或敏感命名空间时会造成什么越权？
+//	提示：结合 AppProject 中 logs 权限配置与「最小权限」边界。
 func (s *Server) PodLogs(q *application.ApplicationPodLogsQuery, ws application.ApplicationService_PodLogsServer) error {
 	if q.PodName != nil {
 		podKind := "Pod"
@@ -2314,6 +2477,21 @@ func effectiveSyncRequestDryRun(a *v1alpha1.Application, syncReq *application.Ap
 	return false
 }
 
+// [中文导读] Sync 并不直接执行同步，而是「构造并写入 Operation 对象」，由 controller 通过
+// argo.SetAppOperation 写入 a.Operation 后驱动 reconcile 完成实际同步。前置校验顺序：
+//  1. RBAC Get 取应用 -> SyncWindow 是否允许同步（不允许返回 PermissionDenied）；
+//  2. RBAC Sync 权限；若带本地 Manifests，还需 Override 权限，且自动同步开启时禁止非 dryRun 的本地同步；
+//  3. 应用正处于删除中则拒绝；随后 resolveSourceRevisions 解析目标 revision（可能访问 RepoServer/缓存）；
+//  4. 合并 SyncPolicy 与请求参数（请求显式值优先，其次 manualDefaults）、replace 选项受服务端开关限制、
+//     启用 source integrity 时禁止本地 manifests；
+//  5. 组装 SyncOperation（含 prune/dryRun/strategy/resources/sources/revisions/initiator）写入 Operation，
+//     并记录审计事件。
+//
+// [学习思考] 为什么 Sync 的 dryRun 需要 effectiveSyncRequestDryRun 统一解析（请求值优先、否则取
+//
+//	manualDefaults）？如果各个分支直接读 syncReq.GetDryRun()，会出现什么「明明 dryRun 却真同步」的隐患？
+//	提示：nil 与 false 在 proto getter 中无法区分。
+//
 // Sync syncs an application to its target state
 func (s *Server) Sync(ctx context.Context, syncReq *application.ApplicationSyncRequest) (*v1alpha1.Application, error) {
 	a, proj, err := s.getApplicationEnforceRBACClient(ctx, rbac.ActionGet, syncReq.GetProject(), syncReq.GetAppNamespace(), syncReq.GetName(), "")
