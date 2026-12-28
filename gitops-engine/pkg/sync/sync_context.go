@@ -1,5 +1,19 @@
 package sync
 
+// 【文件导读】
+// 1. 架构定位：本文件是 Argo CD 3.8.0 内置 gitops-engine 的同步执行内核（学习阶段 3C），承载主链路 B 的绝对核心：
+//    PreSync -> Sync -> PostSync/SyncFail 阶段推进、Sync Wave 排序、Hook 生命周期与删除策略，
+//    以及 DryRun/Apply/Replace/SSA/Prune 的并发执行。
+// 2. 核心速览：
+//    - SyncContext / syncContext：一次 sync operation 的执行上下文与对外接口（Sync/Terminate/GetState）；
+//    - getSyncTasks：把期望资源与 Hook 展开为 syncTask 列表，完成阶段/波次排序、prune 波次反转、CRD 与权限校验；
+//    - Sync：主状态机，每轮只推进当前最小 (phase, wave)，按运行中/待删除/失败分支驱动状态迁移；
+//    - runTasks / applyObject / pruneObject：并发执行任务（移除 finalizer -> prune -> 删除旧 Hook -> 创建/更新）；
+//    - executeSyncFailPhase / Terminate / deleteHooks：失败钩子、终止流程与 Hook 清理语义。
+// 3. 上下游关系：上层控制器通过 NewSyncContext 构造并周期性调用 Sync，输入为 ReconciliationResult（target/live 对）与
+//    diff 结果，内部依赖 syncTask、resourceOps/kubectl、discovery、health 与 hook/resource 工具包。
+// 4. 建议阅读顺序：SyncContext 接口 -> syncContext 结构体 -> getSyncTasks -> Sync -> runTasks ->
+//    applyObject/pruneObject -> executeSyncFailPhase/Terminate -> stateSync。
 import (
 	"context"
 	"fmt"
@@ -63,6 +77,11 @@ func (r *reconciledResource) key() kubeutil.ResourceKey {
 	return kubeutil.GetResourceKey(r.Target)
 }
 
+// 【导读】SyncContext 是一次 Sync Operation 的对外驱动接口，由上层控制器周期调用：
+// Sync 每次只推进一个状态机步骤（可多次重入，靠内部 syncRes 记录已完成结果实现幂等）；
+// Terminate 异步终止进行中的 Hook 并更新操作阶段；GetState 返回当前阶段、消息与资源结果快照（按 Order 排序）。
+// [学习思考] Sync 被反复调用以“步进”整个同步，而不是一次跑完：这种设计如何依赖 syncRes 持久化任务结果来保证重入幂等？
+// 提示：对比 getSyncTasks 如何把已有 syncRes 回填到 task.syncStatus/operationState，以及 started() 如何判定首次执行。
 // SyncContext defines an interface that allows to execute sync operation step or terminate it.
 type SyncContext interface {
 	// Terminate terminates sync operation. The method is asynchronous: it starts deletion is related K8S resources
@@ -242,6 +261,10 @@ func WithClientSideApplyMigration(enabled bool, manager string) SyncOpt {
 	}
 }
 
+// 【导读】NewSyncContext 装配一次同步所需的 dynamic/discovery/extensions 客户端与 resourceOps，
+// 并按 ResourceKey 将 ReconciliationResult 的 Target/Live 成对归并为 resources；随后应用 SyncOpt
+// 覆盖 prune/replace/SSA/dryRun/权限校验等策略。返回的 cleanup 必须由调用方在同步结束后释放 resourceOps。
+// 该构造函数不发起任何集群写操作，真正执行发生在 Sync。
 // NewSyncContext creates new instance of a SyncContext
 func NewSyncContext(
 	revision string,
@@ -385,6 +408,13 @@ func (sc *syncContext) getOperationPhase(obj *unstructured.Unstructured) (common
 	return phase, message, nil
 }
 
+// 【导读】syncContext 是同步状态机的内部实现：持有期望/实时资源映射、Hook 列表、各类策略开关
+// （prune、replace、force、SSA、pruneLast、dryRun、skipHooks 等），以及按 ResourceKey:SyncPhase
+// 索引的 syncRes 结果表。lock 仅保护并发 runTasks 阶段对 syncRes 的写入；syncTask 每轮由
+// getSyncTasks 重新生成，因此不跨轮共享。
+// [学习思考] 并发 apply/prune 时多个 goroutine 会调用 setResourceResult 写 syncRes 并修改 task 字段：
+// 为什么这里只需要一把保护 syncRes 的 mutex，而不需要对 task 或 phase/message 加锁？是否存在竞态或状态覆盖隐患？
+// 提示：观察 runTasks 的任务切分粒度，以及 setOperationPhase 只在主 goroutine 中调用这一约束。
 type syncContext struct {
 	healthOverride      health.HealthOverride
 	permissionValidator common.PermissionValidator
@@ -489,6 +519,13 @@ func (sc *syncContext) setRunningPhase(tasks syncTasks, isPendingDeletion bool) 
 	sc.setOperationPhase(common.OperationRunning, message)
 }
 
+// 【导读】Sync 是同步主状态机入口，每次调用只推进当前最小 (phase, wave) 一批任务：
+// 1) getSyncTasks 生成任务并完成权限/CRD 校验；2) 首次执行（!started()）先做一次 dry-run 校验并特殊处理应用命名空间创建；
+// 3) 刷新运行中任务（Hook/资源）健康度；4) 存在运行中的多步任务或 Hook 时等待；
+// 5) 处理 pending deletion 的 prune 与已完成 Hook 的 finalizer/清理；6) 存在完成但失败的任务时进入 SyncFail 阶段或标记失败；
+// 7) 过滤已完成任务后对当前 phase/wave 执行 runTasks，并按 runState（successful/pending/failed）决定成功、继续等待或触发失败钩子。
+// [学习思考] Sync 通过 started()（即 len(syncRes)>0）判断是否已做过 dry-run，这种判定在并发、重试、部分任务失败的场景下是否可靠？
+// 提示：考虑 Sync 被重复调用、失败后 syncRes 仍保留记录，以及 applyOutOfSyncOnly 在 dry-run 前后过滤任务集的变化。
 // Sync executes next synchronization step and updates operation status.
 func (sc *syncContext) Sync(ctx context.Context) {
 	ctx, span := tracer.Start(ctx, "sync.Sync")
@@ -744,6 +781,9 @@ func (sc *syncContext) Sync(ctx context.Context) {
 	}
 }
 
+// 【导读】Terminate 异步中止同步：先移除已完成 Hook 的 finalizer，再抢占式终止运行中的 Hook
+// （必要时删除 finalizer 并删除资源），最后将阶段置为 Failed("Operation terminated") 或 Error。
+// 它不等待资源彻底删除，调用方需继续观察集群状态；该路径不会触发 SyncFail 钩子。
 // Terminate terminates sync operation. The method is asynchronous: it starts deletion is related K8S resources
 // such as in-flight resource hooks, updates operation status, and exists without waiting for resource completion.
 func (sc *syncContext) Terminate(ctx context.Context) {
@@ -941,6 +981,12 @@ func (sc *syncContext) deleteHooks(ctx context.Context, hooksPendingDeletion syn
 	}
 }
 
+// 【导读】executeSyncFailPhase 负责 SyncFail 阶段：若无失败 Hook 则直接把操作置为 Failed；
+// 若所有失败 Hook 已完成则汇总失败原因并置 Failed；否则先启动 pending 的失败 Hook 并返回 false，
+// 让外层 Sync 保持 Running 并在后续轮次继续推进，避免在 Hook 运行期间过早终结操作。
+// [学习思考] 失败钩子运行期间为何必须让 Sync 返回 Running 而不是立即 Failed？若失败钩子自身也失败，
+// 状态与消息如何合并，怎样避免无限重试或丢失原始失败原因？
+// 提示：关注 Sync 中按 SyncPhaseSyncFail 的任务切分，以及 completed/running/pending 三态判定。
 func (sc *syncContext) executeSyncFailPhase(ctx context.Context, syncFailTasks, syncFailedTasks syncTasks, message string) (completed bool) {
 	errorMessageFactory := func(tasks syncTasks, message string) string {
 		messages := tasks.Map(func(task *syncTask) string {
@@ -988,6 +1034,12 @@ func (sc *syncContext) containsResource(resource reconciledResource) bool {
 	return sc.resourcesFilter == nil || sc.resourcesFilter(resource.key(), resource.Target, resource.Live)
 }
 
+// 【导读】getSyncTasks 将资源映射与 Hook 列表展开为按 (phase, wave) 排序的 syncTask 集合：
+// 为每个资源生成对应阶段任务；为 Hook 生成确定性名称并注入 hook finalizer；补全命名空间并绑定 liveObj；
+// 通过 discovery 校验资源与权限，处理 CRD 尚未注册时的 skipDryRun；对 prune 任务做唯一波次的对称反转以逆序清理，
+// 对 pruneLast 任务延后到 Sync 最后一波 + 1；最后回填历史 syncRes 结果并排序。
+// [学习思考] Prune 波次为何要相对创建波次做“对称交换”而不是简单取负？pruneLast 与默认波次反转同时作用时会产生什么排序语义？
+// 提示：注意唯一 prune 波次列表的对称 swap，以及 pruneLast 直接把 waveOverride 覆盖为 syncPhaseLastWave 的优先级。
 // generates the list of sync tasks we will be performing during this sync.
 func (sc *syncContext) getSyncTasks(ctx context.Context) (_ syncTasks, successful bool) {
 	ctx, span := tracer.Start(ctx, "sync.getSyncTasks")
@@ -1444,6 +1496,13 @@ func (sc *syncContext) performCSAUpgradeMigration(ctx context.Context, liveObj *
 	})
 }
 
+// 【导读】applyObject 对单个任务执行写入：根据全局开关与资源注解决定 replace/force/SSA；
+// dry-run 恒用 DryRunClient 仅校验清单合法性；SSA 开启且非 dry-run 时先执行 CSA->SSA 的 managedFields 迁移；
+// replace 路径对 CRD 与 Namespace 特殊降级为 Update，避免重建触发级联删除；liveObj 为空时走 Create；
+// 创建 CRD 后尽力等待其 Ready。返回 ResultCodeSyncFailed 或 ResultCodeSynced 及消息。
+// [学习思考] 为什么 replace 模式要单独规避 CRD 和 Namespace？Create 与 Apply 的分支依据（liveObj 是否为空）
+// 在资源刚被删除或控制器缓存过期时会带来什么边界问题？
+// 提示：结合 shouldReplace 分支、IsCRD/NamespaceKind 判断，以及 ensureCRDReady 的 best-effort 错误处理。
 func (sc *syncContext) applyObject(ctx context.Context, t *syncTask, dryRun, validate bool) (common.ResultCode, string) {
 	ctx, span := tracer.Start(ctx, "sync.apply")
 	if span.IsRecording() {
@@ -1515,6 +1574,11 @@ func (sc *syncContext) applyObject(ctx context.Context, t *syncTask, dryRun, val
 	return common.ResultCodeSynced, message
 }
 
+// 【导读】pruneObject 处理待清理对象：未开启 prune 或资源标注 prune=false 时返回 PruneSkipped；
+// dry-run 下只返回 Pruned(dry run) 而不真正删除；真正删除时若对象已有 deletionTimestamp 则跳过，
+// 避免重复调用触发资源更新热循环；删除传播策略由 getDeleteOptions 决定（默认 Foreground）。
+// [学习思考] 为什么需要检查 deletionTimestamp 来避免热循环？Foreground 与 Background 删除对本轮状态机的等待语义有何不同？
+// 提示：结合 Sync 中 prunedTasksPendingDelete 的等待分支，以及 prune=confirm 的确认机制。
 // pruneObject deletes the object if both prune is true and dryRun is false. Otherwise appropriate message
 func (sc *syncContext) pruneObject(ctx context.Context, t *syncTask, prune, dryRun bool) (common.ResultCode, string) {
 	ctx, span := tracer.Start(ctx, "sync.prune")
@@ -1654,6 +1718,13 @@ const (
 	failed
 )
 
+// 【导读】runTasks 并发执行给定任务集合，顺序固定为：移除已有 Hook 的旧 finalizer（保证幂等）->
+// 校验 prune 确认（未确认返回 pending）-> 并发 prune -> 删除 deleteBeforeCreation 的旧 Hook/资源
+// （成功删除后返回 pending 等待下一轮）-> 按 Kind 分组批量 apply/create。并发结果由 stateSync 聚合为
+// successful/pending/failed 三态；dry-run 下除失败外不写资源结果（全局 dryRun 除外）。
+// [学习思考] 为什么按 Kind 分组等待，而不是所有创建任务一次性并发？删除类任务成功后返回 pending 而非继续创建，
+// 这对依赖删除顺序的资源和 Hook 生命周期有什么意义？
+// 提示：关注 tasksGroup 的 Kind 切换边界，以及状态聚合的单调规则（failed 不会被后续结果降级）。
 func (sc *syncContext) runTasks(ctx context.Context, tasks syncTasks, dryRun bool) runState {
 	dryRun = dryRun || sc.dryRun
 
@@ -1882,6 +1953,12 @@ func resourceResultKey(key kubeutil.ResourceKey, phase common.SyncPhase) string 
 	return key.String() + ":" + string(phase)
 }
 
+// 【导读】stateSync 是轻量并发状态聚合器：Go 在独立 goroutine 中执行任务函数并把 runState 送入
+// 无缓冲 channel，Wait 汇总全部结果，按 successful < pending < failed 的偏序取最坏状态
+// （一旦 failed 不会被 pending/successful 降级）。
+// [学习思考] Wait 对三种状态的合并是单调 meet 运算，这保证了什么？无缓冲 results channel 在 Wait 消费前
+// 多个 goroutine 同时发送是否安全，是否存在阻塞或 goroutine 泄漏风险？
+// 提示：Wait 另起 goroutine 在 wg.Wait() 后 close(results)，主循环 range 消费；分析调度时序与关闭时机。
 type stateSync struct {
 	wg           sync.WaitGroup
 	results      chan runState

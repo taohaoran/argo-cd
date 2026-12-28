@@ -4,6 +4,24 @@ The package provide functions that allows to compare set of Kubernetes resources
 */
 package diff
 
+// 【文件导读】
+// 1）架构定位：本文件属于 Argo CD 3.8.0 gitops-engine 的“阶段 3C：三方合并与 Server-Side Diff 算法内核”，
+//    对应主链路 A（底层比对内核）：决定“期望配置 config”与“集群现状 live”之间是否存在差异，
+//    并输出统一的 DiffResult。它是 sync 前预测（predicted live）、OutOfSync 判定与 diff 展示的共同底座。
+// 2）核心结构体/接口/入口函数速览：
+//    - DiffResult / DiffResultList：单资源与批量比对的统一结果载体（Modified、NormalizedLive、PredictedLive）。
+//    - Normalizer 接口 + GetNoopNormalizer：比对前的资源归一化扩展点（由上层注入忽略差异、已知类型归一化等逻辑）。
+//    - Diff：总入口，按 Options/注解在 Server-Side Diff、三方合并 Diff（ThreeWayDiff）与两方 Diff（TwoWayDiff）之间路由。
+//    - ServerSideDiff / serverSideDiff：调用 kube-apiserver 的 Server-Side Apply dry-run 生成 predicted live，再与 live 比对。
+//    - ThreeWayDiff / threeWayMergePatch：基于 last-applied-configuration 注释做三方合并（StrategicMergePatch 或 JSON Merge Patch）。
+//    - DiffArray：对长度一致的 config/live 列表逐项调用 Diff 并汇总。
+//    - Normalize / NormalizeSecret：按资源类型做通用归一化（Secret、RBAC、Endpoints 等）并调用自定义 Normalizer。
+// 3）上下游关系：上游为 gitops-engine 的 sync/比对逻辑（如 pkg/sync 的资源比对与 Argo CD controller 的差异计算），
+//    通过 Option 注入 serverSideDryRunner、normalizer、manager、logger 等依赖；下游依赖 scheme/strategicpatch/jsonmergepatch、
+//    structured-merge-diff（fieldpath/typed）及 pkg/utils/json 做补丁与字段清理；结果回传上层用于同步策略与 UI/CLI 展示。
+// 4）阅读建议：先读 Diff 掌握“如何选择比对算法”的主干分支，再按需读 ServerSideDiff（服务端路径）、
+//    ThreeWayDiff/threeWayMergePatch（客户端三方合并路径）与 Normalize（归一化前置处理），最后看 DiffArray 批量封装。
+
 import (
 	"bytes"
 	"context"
@@ -37,6 +55,11 @@ const (
 	replacement                 = "++++++++"
 )
 
+// 【结构体导读】DiffResult / DiffResultList：比对结果的统一数据契约。
+// DiffResult 以三字段表达单资源差异：Modified 是否不一致；NormalizedLive 是归一化后的线上现状 YAML；
+// PredictedLive 是“应用期望配置后应当出现”的预测线上状态 YAML（创建/删除边界场景下可能为字面量 "null"）。
+// DiffResultList 仅在批量场景（DiffArray）中使用，用聚合的 Modified 标记任一元素存在差异。
+// 注意这两个字段都是 []byte 形式的 YAML 表示，便于上层直接转为展示/事件，不保留 unstructured 对象。
 // Holds diffing result of two resources
 type DiffResult struct {
 	// Modified is set to true if resources are not matching
@@ -59,6 +82,14 @@ func (n *noopNormalizer) Normalize(_ *unstructured.Unstructured) error {
 	return nil
 }
 
+// 【接口导读】Normalizer：比对前的资源归一化扩展点。
+// Normalize 会原地修改传入的 unstructured（返回 error 但不中断比对，见 Normalize 中的错误仅记日志）。
+// 上层（如 controller 的 ignoreDifferences、已知类型字段清理、自定义资源归一化）通过组合多个 Normalizer 注入，
+// Diff 内部在计算差异前对 config、live、predictedLive、orig 分别调用。
+// 默认实现 noopNormalizer 不做任何修改，GetNoopNormalizer 提供无副作用实例。
+// [学习思考] 归一化函数会原地修改共享的 unstructured 对象，且多个 Normalizer 串联执行。如果同一对象在一条比对链路中被
+// 多次 Normalize（例如 config 先在 Diff 里归一化，再传给 ServerSideDiff/ThreeWayDiff 内部再次归一化），会带来哪些
+// 幂等性风险？提示：考虑删除字段、Secret base64 编码、忽略差异路径在不同阶段的叠加效果，以及深拷贝边界。
 // Normalizer updates resource before comparing it
 type Normalizer interface {
 	Normalize(un *unstructured.Unstructured) error
@@ -69,6 +100,15 @@ func GetNoopNormalizer() Normalizer {
 	return &noopNormalizer{}
 }
 
+// 【函数导读】Diff：整个比对内核的总入口与算法路由器。
+// 流程：解析 Option → 判定是否走 Server-Side Diff（显式 serverSideDiff 选项，或 config 带 ServerSideApply=true 注解）→
+// 仅当 SSD 真正会执行时（显式选项或提供了 dryRunner）才跳过完整归一化（preDiffOpts 追加 WithSkipFullNormalize）→
+// 对 config/live 做 remarshal 与归一化 → 若走 SSD 调用 ServerSideDiff；否则尝试读取 live 上的
+// last-applied-configuration 注释作为 orig 走 ThreeWayDiff，失败或缺失时降级为 TwoWayDiff。
+// 关键不变量：config 或 live 为 nil 代表创建/删除，会被对应的 Diff 实现转交 handleResourceCreateOrDeleteDiff 处理。
+// [学习思考] Diff 中 willUseSSD 的判定条件比 serverSideDiff 意图更严格（仅有注解而无 dryRunner 时回退到客户端 diff）。
+// 为什么不能只凭注解就跳过完整归一化？如果跳过，客户端回退路径会出现什么后果？提示：结合 ignoreDifferences 与
+// 已知类型归一化在“无 dryRunner 的 CLI 场景”下的行为来思考。
 // Diff performs a diff on two unstructured objects. If the live object happens to have a
 // "kubectl.kubernetes.io/last-applied-configuration", then perform a three way diff.
 func Diff(ctx context.Context, config, live *unstructured.Unstructured, opts ...Option) (*DiffResult, error) {
@@ -140,6 +180,15 @@ func Diff(ctx context.Context, config, live *unstructured.Unstructured, opts ...
 	return TwoWayDiff(config, live)
 }
 
+// 【函数导读】ServerSideDiff / serverSideDiff：Server-Side Apply dry-run 比对路径。
+// ServerSideDiff 是对外包装：config 与 live 均存在时进入 serverSideDiff；任一为 nil（创建/删除）则直接走浅层 diff，
+// 避免一次多余的 KubeAPI 调用。serverSideDiff 核心依赖 options.serverSideDryRunner（缺失即报错），流程为：
+// 让 kube-apiserver 以 manager 身份对 config 做 SSA dry-run 得到 predictedLive → 可选地用 removeWebhookMutation
+// 剔除 mutating webhook 带来的非期望改动 → 对 predictedLive 与 live 做同等 remarshal/归一化 →
+// 清除 managedFields/resourceVersion/generation/last-applied 注释等噪声元数据 → 序列化后交给 buildDiffResult。
+// [学习思考] SSD 路径强依赖 apiserver 的 dry-run 结果，并会显式剥离 managedFields 与 resourceVersion。
+// 如果 predictedLive 与 live 的 managedFields 处理不对称，或 dry-run 结果包含 transient 字段，会如何造成误报/漏报？
+// 提示：思考幂等性（同一输入多次 dry-run 是否一致）、webhook 变更剔除依赖 TypeResolver 的安全边界。
 // ServerSideDiff will execute a k8s server-side apply in dry-run mode with the
 // given config. The result will be compared with given live resource to determine
 // diff. If config or live are nil it means resource creation or deletion. In this
@@ -580,6 +629,15 @@ func applyPatch(liveBytes []byte, patchBytes []byte, newVersionedObject func() (
 	return liveBytes, predictedLiveBytes, nil
 }
 
+// 【函数导读】ThreeWayDiff：客户端三方合并（kubectl diff 等价逻辑）。
+// 输入 orig（last-applied-configuration 反序列化）、config（期望）、live（现状）。
+// 步骤：先对 orig/config 去除 metadata.namespace 与空 annotations（避免无意义差异）→ threeWayMergePatch 计算补丁：
+// 若 GVK 能命中内置 scheme 则用 strategicpatch 三方合并（含 StatefulSet volumeClaimTemplates 特殊 workaround），
+// 否则退化为 JSON Merge Patch（并从 live 中扣除 orig 未声明的字段）→ 将补丁应用到 live 得到 predictedLive →
+// 与 live 一起交给 buildDiffResult。
+// [学习思考] 同一个三路输入，命中内置 scheme 时走 StrategicMergePatch（可按 struct tag 合并 list、保留默认字段），
+// 未命中时走 JSON Merge Patch 且会从 live 中移除 orig 里没有的字段。这种“两套语义”的不对称会如何影响 CRD/未知类型
+// 的误报率？提示：考虑 CRD 的 list 合并语义、服务端默认值、以及该分支作为长期兼容边界的取舍。
 // ThreeWayDiff performs a diff with the understanding of how to incorporate the
 // last-applied-configuration annotation in the diff.
 // Inputs are assumed to be stripped of type information
@@ -714,6 +772,9 @@ func threeWayMergePatch(orig, config, live *unstructured.Unstructured) ([]byte, 
 	return patch, nil, nil
 }
 
+// 【函数导读】GetLastAppliedConfigAnnotation：从 live 的注解中读取并反序列化
+// kubectl.kubernetes.io/last-applied-configuration，作为三方合并的 orig（“上次应用时的期望”）。
+// live 为 nil 或注解缺失返回 nil, nil（不视为错误），仅 JSON 非法时返回错误；Diff 中读取失败会记录日志并降级为两方 diff。
 func GetLastAppliedConfigAnnotation(live *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	if live == nil {
 		return nil, nil
@@ -731,6 +792,10 @@ func GetLastAppliedConfigAnnotation(live *unstructured.Unstructured) (*unstructu
 	return &obj, nil
 }
 
+// 【函数导读】DiffArray：批量比对封装。要求 configArray 与 liveArray 长度严格一致（按索引一一对应，代表同一组资源），
+// 串行逐项调用 Diff，任一项出错即整体失败返回；聚合 Modified 为各项逻辑或。
+// [学习思考] 当前按索引串行遍历并在首个错误处短路返回，而 SSD 路径每次 Diff 都可能触发一次 apiserver dry-run。
+// 如果改为并发执行，需要守住哪些不变量？提示：结果顺序与下标对应、错误聚合/取消（context）、dry-run 限流与重试幂等。
 // DiffArray performs a diff on a list of unstructured objects. Objects are expected to match
 // environments
 func DiffArray(ctx context.Context, configArray, liveArray []*unstructured.Unstructured, opts ...Option) (*DiffResultList, error) {
@@ -757,6 +822,13 @@ func DiffArray(ctx context.Context, configArray, liveArray []*unstructured.Unstr
 	return &diffResultList, nil
 }
 
+// 【函数导读】Normalize：比对前的统一归一化入口（原地修改传入对象）。
+// 固定清理 metadata.creationTimestamp，并按 GVK 分派到专用归一化：Secret（NormalizeSecret 处理 stringData/空值）、
+// RBAC Role/ClusterRole、Endpoints；随后在未设置 skipFullNormalize 时调用注入的 o.normalizer（忽略差异、已知类型归一化），
+// 其错误只记录日志不向上返回。SSD 路径通过 WithSkipFullNormalize 跳过最后一步，由 SSD 自身在 dry-run 后执行归一化。
+// [学习思考] Normalize 直接修改调用方传入的对象，且对 normalizer 的错误采取“吞掉并记日志”的容错策略。
+// 这对调用方的对象所有权、缓存复用以及一致性意味着什么？若自定义 Normalizer 出错，静默继续比对是否会掩盖真实差异？
+// 提示：结合控制器缓存中对象是否深拷贝、以及 SSD 路径“归一化时机后移”的设计权衡。
 func Normalize(un *unstructured.Unstructured, opts ...Option) {
 	if un == nil {
 		return

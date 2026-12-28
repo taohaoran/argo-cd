@@ -24,6 +24,24 @@
 // any resource's UID to its direct children, eliminating the need for O(n) graph building.
 package cache
 
+// 【文件导读】
+// 1. 定位：本文件属于 Argo CD 3.8.0 gitops-engine 缓存层（阶段 3C），实现单集群动态资源缓存的核心数据模型与读路径：
+//    ClusterCache 对外契约、store 共享状态、资源索引与 OwnerReference 父子拓扑维护。
+//    注意：实际负责 discover/list/watch 循环的 syncEngine/watchEngine 位于同包其他文件，本文件通过 c.engine 调用它们。
+// 2. 核心速览：
+//    - ClusterCache / clusterCache：对外接口与聚合实现（嵌入 store，持有 syncEngine）。
+//    - store：resources 主表、nsIndex 命名空间索引、parentUIDToChildren 反向父子索引、apisMeta、锁与事件处理器。
+//    - EnsureSynced / clusterCacheSync.synced / Invalidate：同步状态机与缓存失效。
+//    - listResources：带信号量限流、分页与重试的 List 封装。
+//    - handleCRDEvent / handleAPIServiceEvent / reconcileAPIServiceWatches：CRD 与聚合 API 变更后的重发现。
+//    - setNode / updateIndexes / removeIndexes：节点与索引的一致性维护（含 StatefulSet→PVC 推断 OwnerRef）。
+//    - IterateHierarchyV2 及辅助函数：带环检测的跨命名空间资源树遍历。
+//    - GetManagedLiveObjs：按托管判定从缓存/实时 API 解析 live 对象。
+// 3. 上下游：上游为 controller/reconciliation 等通过 ClusterCache 读取缓存；向下经 dynamic client 与 watchEngine 对接 K8s API Server；
+//    缓存的 Resource 与索引被 app diff、资源树与健康评估消费。
+// 4. 建议起点：先读 ClusterCache 接口与 store 结构体，再按 EnsureSynced → listResources → setNode/updateIndexes 顺序阅读，
+//    最后看 IterateHierarchyV2 与 GetManagedLiveObjs。
+
 import (
 	"context"
 	"fmt"
@@ -148,6 +166,14 @@ type (
 	Unsubscribe              func()
 )
 
+// ClusterCache 是集群缓存的对外契约：同步入口 EnsureSynced、只读快照（API 资源/集群信息）、
+// 资源查询与层级遍历，以及四类事件订阅（资源更新、原始 watch 事件、事件批处理、relist 漂移）。
+// 并发约定：带锁回调（GetManagedLiveObjs 的 isManaged、OnRelistDrift）在缓存读写锁内执行，
+// 回调实现不得再回调缓存，否则会自死锁；GetAPIResources 返回不可变快照，调用方不得原地修改。
+//
+// [学习思考] 为什么 ClusterCache 把 OnResourceUpdated / OnEvent 等回调设计成“在缓存锁内同步派发”，
+// 而不是异步投递到队列？这样做对 Argo CD 的应用状态一致性有什么收益，又会带来哪些死锁与慢消费者风险？
+// 提示：结合 dispatchResourceUpdated 调用时持锁，以及 Subscribe/Unsubscribe 的生命周期考虑。
 type ClusterCache interface {
 	// EnsureSynced checks cache state and synchronizes it if necessary
 	EnsureSynced() error
@@ -241,6 +267,16 @@ func NewClusterCache(config *rest.Config, opts ...UpdateSettingsFunc) *clusterCa
 	return cache
 }
 
+// store 是 clusterCache 各同步引擎共享的状态与读路径：资源主表 resources、命名空间索引 nsIndex、
+// 父子反查索引 parentUIDToChildren、API 元数据 apisMeta、设置项与事件处理器。
+// 并发不变式：resources/nsIndex/apisMeta/parentUIDToChildren 由 c.lock 保护；
+// serverVersion/apiResources/namespacedResources 通过 atomic.Pointer 发布不可变快照供无锁读取；
+// handlersLock 只保护处理器注册表，与 c.lock 分层，获取多个锁时遵循固定顺序避免死锁。
+//
+// [学习思考] 为何 apiResources、namespacedResources 等字段要用“写时复制 + atomic.Pointer”而不是统一走 c.lock？
+// 在高频 reconcile 读取与低频 CRD 变更并发的场景下，这种设计换来了什么，又要求写者遵守什么不变量？
+// 提示：看 appendAPIResource/deleteAPIResource 与 loadNamespacedResources 的注释。
+//
 // store is the cluster cache state shared by every sync engine: the resource
 // indexes, read paths, discovery, settings and event handlers.
 //
@@ -330,6 +366,9 @@ type clusterCache struct {
 	engine syncEngine
 }
 
+// clusterCacheSync 记录最近一次缓存同步的时间与错误，并保存全量 resync 周期。
+// 锁序约定：syncStatus.lock 独立于父 store.lock，但禁止持有 syncStatus.lock 时再获取 store.lock；
+// 需要两把锁时必须先取 store.lock 再取 syncStatus.lock（见 EnsureSynced 先释放再调用 engine）。
 type clusterCacheSync struct {
 	// When using this struct:
 	// 1) 'lock' mutex should be acquired when reading/writing from fields of this struct.
@@ -599,6 +638,13 @@ func (c *store) newResourceWithManifestSettings(un *unstructured.Unstructured, p
 	return resource
 }
 
+// setNode/updateIndexes/removeIndexes 构成资源节点与索引维护的单一入口，调用方必须持有 c.lock：
+// 同时维护 resources、nsIndex 与 parentUIDToChildren，并处理 StatefulSet→PVC 这类无法直接读取
+// ownerReference 时按规则推断出的“隐式父子关系”，增删节点时同步回写推断 OwnerRef 与反查索引。
+//
+// [学习思考] 推断 OwnerRef（isInferredParentOf）在 updateIndexes 中会遍历整个 namespace 的节点并就地修改既有 Resource，
+// 这是否破坏了读路径的无锁安全？为什么该逻辑必须在写锁内完成，且遍历时还要防止自引用与重复计数？
+// 提示：结合 IterateHierarchyV2 在 RLock 下读取 OwnerRefs 与 buildGraph 对并发只读的约束思考。
 // setNode stores n and updates the indexes. Every upsert goes through it, so
 // index maintenance lives in one place; callers decide whether to dispatch
 // OnResourceUpdated. Caller must hold c.lock.
@@ -772,6 +818,14 @@ func runSynced(lock sync.Locker, action func() error) error {
 	return action()
 }
 
+// listResources 统一封装动态资源的 List 分页：先获取带权信号量限制并发（避免初始化时多个 GVK 同时 List 造成内存峰值），
+// 再构造分页 pager，并按配置对单页 List 做 retry.OnError 重试；
+// 返回最终列表的 resourceVersion（用于后续 watch 的起点）以及 callback 的执行结果。
+// 注意：callback 在持有信号量期间执行，不得等待可能被其他 listResources 调用者持有的锁。
+//
+// [学习思考] 分页 List 中每一页都会更新外层 resourceVersion，若中途重试成功，返回的 resourceVersion 代表什么？
+// 与后续 watch 的起始版本衔接时，为什么需要保证它来自最后一页而不是第一页？
+// 提示：回顾 ListOptions 分页与 resourceVersion 语义，思考 List→Watch 之间发生写入时的可靠性。
 // listResources creates list pager and enforces number of concurrent list requests
 // The callback should not wait on any locks that may be held by other callers.
 func (c *store) listResources(ctx context.Context, resClient dynamic.ResourceInterface, callback func(*pager.ListPager) error) (string, error) {
@@ -823,6 +877,14 @@ func (c *store) listResources(ctx context.Context, resClient dynamic.ResourceInt
 	return resourceVersion, callback(listPager)
 }
 
+// handleCRDEvent 处理 CRD 的 Added/Modified/Deleted watch 事件：先失效 OpenAPI Schema 缓存，
+// 把 CRD 各版本转换为 APIResourceInfo；Deleted 时在写锁内摘除对应 API 元数据，
+// Added 时追加元数据，随后在写锁内调用 engine.startMissingWatches() 启动新 GVK 的 watch。
+// 调用方不得持有 c.lock（方法内部按需加锁）。
+//
+// [学习思考] CRD 从创建到被 apiserver 真正提供服务存在时间差，handleCRDEvent 只尝试调用一次 startMissingWatches，
+// 而 handleAPIServiceEvent 却用指数退避重试 9 次；这两类资源发现路径的差异说明了什么可靠性边界？
+// 提示：对比 reconcileAPIServiceWatches 的 waitForGroup 判断与 isGroupWatched。
 // handleCRDEvent updates the API resources and watches for a CRD event. Call it
 // without c.lock; it takes the lock around each API resource update and
 // startMissingWatches.
@@ -1009,6 +1071,13 @@ func (c *store) checkPermission(ctx context.Context, reviewInterface authType1.S
 	return true, nil
 }
 
+// EnsureSynced 是 ClusterCache 的同步入口：先在不拿全量 c.lock 的前提下读取同步状态快照，
+// 若在有效期内（正常按 resyncTimeout，出错按 clusterSyncRetryTimeout）直接返回上次错误；
+// 否则委托给 engine.ensureSynced() 触发 discover/list/watch 流程。
+//
+// [学习思考] syncError 非空时 synced() 只把结果缓存 clusterSyncRetryTimeout 那么久，而成功后缓存 resyncTimeout；
+// 这种“失败短退避、成功长周期”的状态机如何平衡故障恢复速度与对 API Server 的 List 压力？
+// 提示：关注 syncTime 同时被用作成功时间和失败时间戳的语义，以及 resyncTimeout=0 的特殊分支。
 // EnsureSynced checks cache state and synchronizes it if necessary
 func (c *clusterCache) EnsureSynced() error {
 	syncStatus := &c.syncStatus
@@ -1050,6 +1119,15 @@ func (c *store) FindResources(namespace string, predicates ...func(r *Resource) 
 	return result
 }
 
+// IterateHierarchyV2 在持有读锁的情况下，从给定根 keys 出发遍历资源树：
+// 命名空间内层级惰性调用 buildGraph 构图（action 拒绝所有根时不付出构图成本），
+// 集群级资源再通过 parentUIDToChildren 索引跨命名空间展开子节点（如 Provider→Revision→Deployment）。
+// 使用 callState（notCalled/inProgress/completed）与 crossNSTraversed 做环检测，防止 ownerReference 成环导致无限递归；
+// action 返回 false 时停止该子树继续下钻。回调在 RLock 下执行，不得回调缓存写方法。
+//
+// [学习思考] 为什么遍历既要维护 per-key 的 callState，又要单独的 crossNSTraversed？
+// 如果一个集群级资源与其命名空间子资源互相持有 ownerReference（环路），缺少哪一个状态会导致死循环或漏遍历？
+// 提示：对照 processNamespaceHierarchy 与 processCrossNamespaceChildren 对两种状态的更新时机。
 // IterateHierarchyV2 iterates through the hierarchy of resources starting from the given keys.
 // It efficiently traverses parent-child relationships, including cross-namespace relationships
 // between cluster-scoped parents and namespaced children, using pre-computed indexes.
@@ -1327,6 +1405,15 @@ func (c *store) managesNamespace(namespace string) bool {
 	return slices.Contains(c.namespaces, namespace)
 }
 
+// GetManagedLiveObjs 根据调用方提供的 isManaged 谓词与目标清单 targetObjs，解析应用实际管理的 live 对象：
+// 阶段一在 RLock 内筛选缓存中“无 OwnerRef 且带 manifest 且 isManaged 为真”的根资源，并对 targetObjs 做浅拷贝快照，
+// 同时记录已 watch 的 GroupKind 集合后立即释放锁；
+// 阶段二在锁外解压 manifest，对未命中目标并发补齐：先用缓存快照，必要时通过 kubectl 直连 API Server 获取或做版本转换；
+// 返回 key→*unstructured.Unstructured 映射。isManaged 在锁内执行，禁止回调缓存。
+//
+// [学习思考] 为什么只把“无 OwnerRef 的根资源”纳入 managed，而子资源要靠 targetObjs 命中或实时查询补齐？
+// 浅拷贝 Resource 后再出锁解码 manifest，又是为了防止缓存热更新与读取之间产生什么竞态？
+// 提示：注意 Resource 的 manifest 可能被压缩替换，以及并发更新时 map 中指针被替换的情形。
 // GetManagedLiveObjs helps finding matching live K8S resources for a given resources list.
 // The function returns all resources from cache for those `isManaged` function returns true and resources
 // specified in targetObjs list. isManaged runs with the cache's read lock held,
