@@ -1,5 +1,29 @@
 package commands
 
+// 【文件导读】
+// 1. 定位：本文件是 Argo CD 3.8.0 CLI 中 `argocd app` 子命令族的实现主体（约 3500 行），
+//    属于学习阶段 1 & 2 的“CLI 用户入口”，也是主链路 C 的起点：
+//    CLI 组装 ApplicationService gRPC 请求 -> API Server -> 消费 Sync/Diff/Watch/Wait 状态流。
+//    注：`argocd app diff` 子命令实现位于同目录 app_diff.go（NewApplicationDiffCommand），
+//    本文件只在命令树上注册它（见 NewApplicationCommand）。
+// 2. 核心速览：
+//    - NewApplicationCommand：`argocd app` 根命令，把所有子命令工厂挂到 cobra 命令树；
+//    - NewApplicationCreate/Get/Set/Unset/Delete/List/Wait/Sync/History/Rollback/Manifests 等：
+//      各子命令入口，负责解析 flags、把 CLI 参数翻译为 apiclient/application 的 gRPC 请求；
+//    - watchOpts：等待条件集合（sync/health/operation/suspended/degraded/delete/hydrated）；
+//    - resourceState / AppWithLock：等待过程中的资源状态去重合并与并发安全的应用快照；
+//    - waitOnApplicationStatus / checkAppWaitConditions / isOperationInProgress：
+//      Watch 事件流消费、超时处理与条件判定的核心状态机；
+//    - resolveEffectiveDryRun / resolveSyncStrategyFromFlags：CLI 显式 flag 与
+//      syncPolicy.manualDefaults 的优先级协商。
+// 3. 上下游关系：上游由 cmd/argocd/main.go 注册根命令；本文件通过 argocdclient.Client /
+//    application.ApplicationServiceClient 调用 API Server；下游输出函数
+//    （printAppSummaryTable、printAppResources、PrintResource 等）负责终端呈现。
+// 4. 建议阅读顺序：先看 NewApplicationCommand 了解命令树全貌，再按
+//    NewApplicationCreateCommand -> NewApplicationGetCommand -> NewApplicationSyncCommand ->
+//    waitOnApplicationStatus（配合 watchOpts / resourceState / AppWithLock / checkAppWaitConditions）
+//    的顺序理解“请求构造 -> gRPC 调用 -> watch 流状态机”的完整链路。
+
 import (
 	"context"
 	"encoding/json"
@@ -58,6 +82,11 @@ import (
 
 var errGetTimedOut = stderrors.New("app get: --timeout reached")
 
+// 【导读】`argocd app` 根命令工厂：仅负责构建命令树并注册所有子命令工厂函数，
+// 本身不做任何 gRPC 调用（不带子命令运行时打印帮助并以 1 退出）。
+// 所有子命令共享同一个 clientOpts，真正的客户端连接在子命令 Run 内按需创建。
+// [学习思考] 为什么各子命令采用“工厂函数返回 *cobra.Command”且把客户端初始化推迟到 Run 中？
+// 提示：考虑命令树构建/单元测试/flag 解析阶段不依赖网络与认证，以及 --server/--auth-token 等全局选项的传播。
 // NewApplicationCommand returns a new instance of an `argocd app` command
 func NewApplicationCommand(clientOpts *argocdclient.ClientOptions) *cobra.Command {
 	command := &cobra.Command{
@@ -104,6 +133,9 @@ func NewApplicationCommand(clientOpts *argocdclient.ClientOptions) *cobra.Comman
 	return command
 }
 
+// 【导读】watchOpts 描述 `app wait` / `app sync` 要等待哪些条件（正交开关集合）。
+// 零值代表“未指定任何条件”，由 getWatchOpts 归一化为默认的 sync+health+operation；
+// 其中 operation/hydrated/delete 针对应用全局状态，其余条件可结合 --resource 只检查选中资源。
 type watchOpts struct {
 	sync      bool
 	health    bool
@@ -114,6 +146,13 @@ type watchOpts struct {
 	hydrated  bool
 }
 
+// 【导读】`argocd app create`：把 CLI flags 或 --file 清单解析为一个或多个 Application，
+// 先 Get 探测是否已存在，再调用 ApplicationService.Create（Upsert 可选），
+// 通过 hasAppChanged 对比输入与返回对象以输出 created/updated/unchanged。
+// 安全不变量：API 对不存在的应用可能返回 PermissionDenied（CVE-2022-41354），
+// 因此这里同时容忍 NotFound 与 PermissionDenied，不把它们当作致命错误。
+// [学习思考] 在“先 Get 再 Create”的非原子流程下，并发创建或 Upsert 语义如何保证幂等？
+// 提示：真正的冲突裁决在服务端（Create 的 Upsert 校验/资源版本），CLI 的 existing 仅用于输出文案。
 // NewApplicationCreateCommand returns a new instance of an `argocd app create` command
 func NewApplicationCreateCommand(clientOpts *argocdclient.ClientOptions) *cobra.Command {
 	var (
@@ -333,6 +372,11 @@ func getSourceNameToPositionMap(app *argoappv1.Application) map[string]int64 {
 	return sourceNameToPosition
 }
 
+// 【导读】`argocd app get`：查询单个应用并渲染摘要表/条件/Operation/参数或 yaml/json/tree 视图。
+// 亮点：--timeout 触发时会放弃带 Refresh 的请求，改为在原始命令 Context 上重试一次不带 refresh 的 Get，
+// 保证卡在刷新时仍能拿到当前状态；随后再拉取 Project 计算 SyncWindows 用于展示。
+// [学习思考] 为什么超时重试要刻意去掉 Refresh/HardRefresh 参数，并换回 c.Context()？
+// 提示：Refresh 可能触发服务端重新生成清单（慢/缓存失效）；带超时的 Context 已被 cancel，必须换新上下文才能继续请求。
 // NewApplicationGetCommand returns a new instance of an `argocd app get` command
 func NewApplicationGetCommand(clientOpts *argocdclient.ClientOptions) *cobra.Command {
 	var (
@@ -1312,6 +1356,11 @@ func findAndPrintDiff(
 }
 
 // NewApplicationDeleteCommand returns a new instance of an `argocd app delete` command
+// 【导读】`argocd app delete`：支持按名称或 -l selector 批量删除，交互式确认（y/n/a），
+// 透传 cascade 与 propagation-policy 到 ApplicationDeleteRequest。
+// 带 --wait 时先 Get 记录 UID/Project 再 Delete，删除后由 checkForDeleteEvent 轮询确认真正消失。
+// [学习思考] 为什么删除等待用“轮询 Get 判断 NotFound 或 UID 变化”而不是 Watch DELETED 事件？
+// 提示：无 finalizer 的应用在 Delete 调用内即刻消失，事后再 Watch 会错过事件（#31819）；UID 变化还能识别被 ApplicationSet 立即重建的场景。
 func NewApplicationDeleteCommand(clientOpts *argocdclient.ClientOptions) *cobra.Command {
 	var (
 		cascade           bool
@@ -1813,6 +1862,15 @@ func printTreeViewDetailed(nodeMapping map[string]argoappv1.ResourceNode, parent
 	_ = w.Flush()
 }
 
+// 【导读】`argocd app sync`：最复杂的子命令入口。按名称/selector/project 解析多个应用后，
+// 依次完成：资源过滤（--resource/--label）、local 清单生成、SyncOptions/Strategy/Retry 组装、
+// 可选 --preview-changes 差异预览与确认、调用 ApplicationService.Sync；
+// 非 --async 时复用 waitOnApplicationStatus(watchOpts{operation:true}) 等待操作完成并校验 final phase。
+// 优先级不变量：仅在 flag 显式 Changed 时才填充 Prune/DryRun/Strategy，未指定时留 nil 让服务端回落到
+// syncPolicy.manualDefaults（见 resolveEffectiveDryRun / resolveSyncStrategyFromFlags）。
+// [学习思考] --preview-changes 到 Sync 之间存在“预览后到提交前集群/仓库已变化”的 TOCTOU 窗口，
+// 为什么 CLI 不做强一致校验，而把一致性交给服务端同步时的实时比对？
+// 提示：预览仅是人工确认辅助；真正的对账以 Sync 触发时 controller/repo-server 计算的结果为准。
 // NewApplicationSyncCommand returns a new instance of an `argocd app sync` command
 func NewApplicationSyncCommand(clientOpts *argocdclient.ClientOptions) *cobra.Command {
 	var (
@@ -2224,6 +2282,10 @@ func resolveEffectiveDryRun(sp *argoappv1.SyncPolicy, dryRun bool, dryRunChanged
 	return sp.GetDryRun()
 }
 
+// 【导读】CLI 与服务端的默认值协商：只有 flag 被显式修改时才覆盖 manualDefaults，
+// 否则返回 nil，由服务端应用 manualDefaults（applyOnly/force/dryRun）。
+// [学习思考] 为什么用 nil 指针（未指定）区分于 false/空字符串（显式指定为 false）？
+// 提示：兼容旧客户端与服务端默认策略演进，避免 CLI 把未知的 manualDefaults 强行覆盖成 false。
 // resolveSyncStrategyFromFlags builds a sync strategy when --strategy and/or --force are set.
 // Unspecified values are initialized from syncPolicy.manualDefaults, then only flags that
 // changed override those defaults. Returns nil when neither flag changed so the server can
@@ -2275,6 +2337,11 @@ func getAppNamesBySelector(ctx context.Context, appIf application.ApplicationSer
 	return appNames, nil
 }
 
+// 【导读】等待输出中的单资源状态快照。Merge 采用“单调补全”合并策略：
+// 仅当新值非空且与当前值不同时才覆盖，返回是否发生变化以决定是否刷新终端行；
+// Key 由 Group/Kind/Namespace/Name 拼接，作为 prevStates 去重/比较的键。
+// [学习思考] 这种“非空字段才更新”的合并策略可能带来什么副作用（例如资源状态恢复或 Message 已过时）？
+// 提示：考虑新状态字段被清空（空字符串）时旧的 Message/Hook 是否会残留，以及 watch 事件乱序/重放时的幂等性。
 // ResourceState tracks the state of a resource when waiting on an application status.
 type resourceState struct {
 	Group     string
@@ -2453,6 +2520,9 @@ func resourceParentChild(ctx context.Context, acdClient argocdclient.Client, app
 
 const waitFormatString = "%s\t%5s\t%10s\t%10s\t%20s\t%8s\t%7s\t%10s\t%s\n"
 
+// 【导读】带互斥锁的应用快照容器：在 watch 事件循环与 timeout 定时器 goroutine 之间
+// 安全地读写当前 Application 指针（SetApp 在定时器回调中、GetApp 在事件循环/收尾打印中并发访问）。
+// 它只保护指针赋值，不保护 *Application 内部字段的深拷贝，持有后应视为只读快照。
 // AppWithLock encapsulates the application and its lock
 type AppWithLock struct {
 	mu  sync.Mutex
@@ -2544,6 +2614,15 @@ func checkAppWaitConditions(app *argoappv1.Application, watch watchOpts, selecte
 	return ready, operationInProgress
 }
 
+// 【导读】`app wait` / `app sync` 共用的等待核心：先判条件是否已满足（--delete 除外），
+// 否则经 WatchApplicationWithRetry 消费 watch 事件流，逐事件更新 AppWithLock、
+// 调用 checkAppWaitConditions，并用 prevStates/resourceState.Merge 增量打印资源状态；
+// 超时由 time.AfterFunc 触发：抓取一次最新 App 写入 AppWithLock 并 cancel 让事件流结束。
+// 关键不变量：finalOperationState 在满足条件当刻单独捕获，因为 printFinalStatus 的 refresh 可能让
+// app.Status.OperationState 与“满足条件时看到的状态”不一致（#5592）。
+// [学习思考] timeout 回调 goroutine 中直接 SetApp + cancel()，与主循环的事件处理之间是否存在竞态？
+// 提示：考虑 cancel 后 appEventCh 仍可能投递已缓冲事件、printFinalStatus 读取 appWithLock 的时机，
+// 以及 refresh=true 时为何要判断 ctx.Err()==nil 才发 refresh 请求。
 // waitOnApplicationStatus watches an application and blocks until either the desired watch conditions
 // are fulfilled or we reach the timeout. Returns the app once desired conditions have been filled.
 // Additionally return the operationState at time of fulfilment (which may be different than returned app).

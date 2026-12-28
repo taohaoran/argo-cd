@@ -16,6 +16,35 @@ limitations under the License.
 
 package v1alpha1
 
+// 【文件导读】
+// 本文件定义 Argo CD 3.8.0 中 ApplicationSet（applicationsets.argoproj.io）自定义资源的完整 API 数据模型，
+// 属于学习阶段 2（核心 CRD 数据模型：ApplicationSet 声明式批量生成模型），服务主链路 D（ApplicationSet 生成与模板渲染）。
+// ApplicationSet 通过“生成器产出参数集合 + 模板渲染”的方式，把一份声明批量展开为多个 Application 资源。
+//
+// 核心结构速览：
+// - ApplicationSet / ApplicationSetList：CRD 顶层对象与列表包装；RBACName 复用 Application 的 RBAC 命名规则。
+// - ApplicationSetSpec：声明式入口字段，包含 GoTemplate、Generators、Template、SyncPolicy、Strategy、
+//   PreservedFields、IgnoreApplicationDifferences、TemplatePatch 等。
+// - ApplicationSetGenerator / ApplicationSetNestedGenerator / ApplicationSetTerminalGenerator：
+//   List、Clusters、Git、SCMProvider、ClusterDecisionResource(DuckType)、PullRequest、Matrix、Merge、
+//   Plugin、Oci 等生成器；嵌套层级受 CRD 不支持递归类型限制而拆成多级结构。
+// - MatrixGenerator / MergeGenerator 及其 Nested 版本：组合型生成器（笛卡尔积、按 mergeKeys 合并）。
+// - ApplicationSetTemplate / ApplicationSetTemplateMeta：待渲染的 Application 元数据与 Spec 模板。
+// - ApplicationsSyncPolicy / ApplicationSetSyncPolicy：生成 Application 的创建、更新、删除策略。
+// - ApplicationSetStrategy / ApplicationSetRolloutStep / ApplicationMatchExpression：渐进式发布（Progressive Sync）编排。
+// - ApplicationSetStatus / ApplicationSetApplicationStatus / ApplicationSetCondition：观测状态、条件与健康度。
+// - 关键方法：ApplicationSetStatus.SetConditions / CalculateHealth、ApplicationSetTree.Normalize、
+//   ApplicationSet.RefreshRequired / QualifiedName、SCM/PullRequest 的 CustomApiUrl。
+//
+// 上下游调用关系：
+// - 上游：Kubernetes apiserver 将这些结构序列化/反序列化，controller 通过 informer 与工作队列监听 CR 变更。
+// - 下游：applicationset 控制器（applicationset/generators/*、applicationset/utils、controllers/applicationset_controller.go）
+//   调用各 generator 产出参数 map，再用 Template/TemplatePatch 渲染为 Application 并执行创建/更新/删除；
+//   Progressive Sync 依据 Strategy 与 status.applicationStatus 推进波次；server/UI 侧用 ApplicationSetTree 构建父子树、
+//   读取 conditions 与 health 展示状态。
+//
+// 建议从 ApplicationSet -> ApplicationSetSpec -> ApplicationSetGenerator 开始，再看具体 Generator、
+// ApplicationSetSyncPolicy/Strategy，最后读 ApplicationSetStatus（SetConditions/CalculateHealth）。
 import (
 	"encoding/json"
 	"sort"
@@ -45,6 +74,14 @@ type ConfigMapKeyRef struct {
 // Note: ApplicationSet and Application share the same field structure (TypeMeta, ObjectMeta, spec, status)
 // for frontend abstraction (AbstractApplication), but spec and status have different types.
 
+// 【导读】ApplicationSet 是 ApplicationSet CRD 的顶层对象（shortName: appset/appsets），结构上与 Application
+// 共享 TypeMeta/ObjectMeta/Spec/Status 形态（便于前端 AbstractApplication 抽象），但 Spec/Status 类型不同。
+// 字段：Spec 声明生成器、模板与同步策略；Status 记录 conditions、每个被管理 Application 的渐进发布进度及汇总健康度。
+// RBACName 复用 security.RBACName，按模板中 Project、命名空间与名称合成 RBAC 主体名，需与 Application 保持一致。
+// [学习思考] 1. ApplicationSet 的 RBACName 取自 Spec.Template.Spec.Project（而非独立字段），当模板 Project 变更时，
+// 权限边界如何跟随变化？这与“先生成 Application 再授权”的时序之间是否存在安全空窗？
+// 提示：关注 security.RBACName 的入参来源、渲染流程与 controller 的权限检查时机。
+//
 // ApplicationSet is a set of Application resources.
 // +genclient
 // +genclient:noStatus
@@ -63,6 +100,18 @@ func (a *ApplicationSet) RBACName(defaultNS string) string {
 	return security.RBACName(defaultNS, a.Spec.Template.Spec.GetProject(), a.Namespace, a.Name)
 }
 
+// 【导读】ApplicationSetSpec 是 ApplicationSet 的声明式核心入口：
+// - Generators：生成器列表，每个生成器产出一组参数 map，最终每个 map 渲染出一个 Application；
+// - Template：基础 Application 模板（metadata + spec），渲染时注入生成器参数；
+// - GoTemplate/GoTemplateOptions：切换 Go text/template 引擎及其选项（与旧 fasttemplate 语法并存）；
+// - TemplatePatch：对渲染后的模板做 JSON patch 微调；PreservedFields：保留生成 Application 上用户手工维护的标签/注解；
+// - IgnoreApplicationDifferences：比较现有 Application 与期望值时的忽略规则，避免控制器反复覆盖；
+// - SyncPolicy/Strategy：生成 Application 的 CRUD 策略与渐进式同步；
+// - ApplyNestedSelectors 已废弃并被忽略（嵌套选择器行为恒开启），保留字段仅为 CRD 向后兼容。
+// [学习思考] 2. Template 渲染、TemplatePatch 修补、PreservedFields 保留与 IgnoreApplicationDifferences 比较四者叠加时，
+// 如何保证控制器重复 reconcile 的幂等性？若用户手工修改了生成 Application 的字段，什么情况下会被“纠正”回模板值，
+// 什么情况下会被忽略？提示：梳理“期望对象计算 -> diff 忽略 -> create/update/delete”的判定顺序。
+//
 // ApplicationSetSpec represents a class of application set state.
 type ApplicationSetSpec struct {
 	GoTemplate        bool                        `json:"goTemplate,omitempty" protobuf:"bytes,1,name=goTemplate"`
@@ -86,6 +135,15 @@ type ApplicationPreservedFields struct {
 	Labels      []string `json:"labels,omitempty" protobuf:"bytes,2,name=labels"`
 }
 
+// 【导读】ApplicationSetStrategy 配置渐进式同步（Progressive Sync / RollingSync）：
+// Type 为策略类型（如 RollingSync），RollingSync.Steps 按序定义波次；每个 Step 用 MatchExpressions（基于生成 Application
+// 的标签）筛选要更新的 Application，MaxUpdate 以 intstr 同时支持固定数量或百分比限制同时更新的应用数。
+// DeletionOrder 控制开启渐进同步时生成 Application 的删除顺序（AllAtOnce 或 Reverse）。
+// 状态机由 controller 依据 status.applicationStatus[].Step/Status 推进，波次内应用健康后才进入下一波。
+// [学习思考] 3. 当某个波次内部分 Application 长时间 Progressing、或标签在波次推进期间被修改导致应用跨 Step 漂移时，
+// 控制器该如何保持 Step 归属与 TargetRevisions 的幂等一致？MaxUpdate 为百分比时是否会在应用数量变化后产生抖动？
+// 提示：关注 applicationset controller 的 rollingSync 计算与 status.applicationStatus 回写逻辑。
+//
 // ApplicationSetStrategy configures how generated Applications are updated in sequence.
 type ApplicationSetStrategy struct {
 	Type        string                         `json:"type,omitempty" protobuf:"bytes,1,opt,name=type"`
@@ -133,6 +191,12 @@ func (s ApplicationsSyncPolicy) AllowDelete() bool {
 	return s == ApplicationsSyncPolicySync || s == ApplicationsSyncPolicyCreateDelete
 }
 
+// 【导读】ApplicationSetSyncPolicy 控制控制器对生成 Application 的写操作边界：
+// ApplicationsSync 取值 create-only / create-update / create-delete / sync（默认 sync），通过 AllowUpdate/AllowDelete 决定
+// 参数变化或生成器不再产出某项时是否更新/删除对应 Application；PreserveResourcesOnDeletion 则在 ApplicationSet
+// 自身被删除时保留其子 Application 及底层资源，属于防误删的数据保护开关。
+// 注意：这里的 sync 指“同步生成结果与子 Application 集合”，与应用自身的 Argo CD Sync 操作不是同一概念。
+//
 // ApplicationSetSyncPolicy configures how generated Applications will relate to their
 // ApplicationSet.
 type ApplicationSetSyncPolicy struct {
@@ -177,6 +241,10 @@ func (a *ApplicationSetResourceIgnoreDifferences) ToApplicationResourceIgnoreDif
 	}
 }
 
+// 【导读】ApplicationSetTemplate 是生成 Application 的模板载体，由模板元数据（名称/命名空间/标签/注解/finalizers）
+// 与完整 ApplicationSpec 组成。顶层 ApplicationSetSpec.Template 提供基础模板，具体 Generator（如 List/Clusters/Git）
+// 也可携带局部的 Template，渲染前按层级合并覆盖；字段名与 Application CR 结构严格对齐，以支持直接反序列化生成。
+//
 // ApplicationSetTemplate represents argocd ApplicationSpec
 type ApplicationSetTemplate struct {
 	ApplicationSetTemplateMeta `json:"metadata" protobuf:"bytes,1,name=metadata"`
@@ -193,6 +261,15 @@ type ApplicationSetTemplateMeta struct {
 	Finalizers  []string          `json:"finalizers,omitempty" protobuf:"bytes,5,name=finalizers"`
 }
 
+// 【导读】ApplicationSetGenerator 是生成器的顶层“标签联合”结构：每个字段对应一种生成器实现
+// （List 静态列表、Clusters 按集群 Secret 标签、Git 扫描仓库目录/文件、SCMProvider 扫描代码托管组织、
+// ClusterDecisionResource 读取 DuckType 资源、PullRequest 扫描 PR/MR、Matrix/Merge 组合生成器、Plugin 外部插件、Oci 扫描 OCI 镜像）。
+// 语义上应只设置其中一个字段，控制器按非空分支路由到对应 Generator 接口实现；Selector 对所有生成器结果做统一的
+// 后置标签过滤。NestedGenerator/TerminalGenerator 是为 CRD 不支持递归类型而设计的嵌套层级镜像，字段集合逐层收窄。
+// [学习思考] 4. CRD/schema 层没有强制“仅一个生成器字段非空”，当用户同时配置多个字段或全为空时，控制器应 fail-fast
+// 还是当作并集生成？若 Selector 后置过滤掉全部参数，生成的 Application 会被删除——结合 SyncPolicy 默认 sync，
+// 这种“空结果即清理”的语义是否存在误删风险，应如何设防？提示：追踪 generator 路由分支与 syncPolicy 删除判断。
+//
 // ApplicationSetGenerator represents a generator at the top level of an ApplicationSet.
 type ApplicationSetGenerator struct {
 	List                    *ListGenerator        `json:"list,omitempty" protobuf:"bytes,1,name=list"`
@@ -288,6 +365,16 @@ type ListGenerator struct {
 	ElementsYaml string                 `json:"elementsYaml,omitempty" protobuf:"bytes,3,opt,name=elementsYaml"`
 }
 
+// 【导读】MatrixGenerator 与 MergeGenerator 是两类组合型生成器：
+// - Matrix：对嵌套生成器结果做笛卡尔积，参数 map 合并（键冲突时后者覆盖）；
+// - Merge：按 MergeKeys 将后续生成器中键值相等的参数集合合并到基础集合并覆盖同名字段，无法匹配的项被忽略。
+// 受 Kubernetes CRD 不支持递归结构限制，嵌套的 Matrix/Merge 在结构体中用 apiextensionsv1.JSON 承载，
+// 由 ToNestedMatrixGenerator/ToNestedMergeGenerator 手动 Unmarshal，再经 ToMatrixGenerator/ToMergeGenerator 统一转换；
+// TerminalGenerator 保证嵌套深度不会无限扩展（例如 matrix 内 merge 内 list）。
+// [学习思考] 5. 多层 Matrix 嵌套会使参数集合规模呈乘积级膨胀，控制器如何在一次 reconcile 中控制内存与 API 写入量，
+// 是否需要上限/去重？Merge 生成器“后者覆盖前者”与 Matrix 的参数覆盖规则在混合嵌套时如何保证结果确定、幂等？
+// 提示：查看 Nested 结构的 JSON 转换路径、参数合并顺序以及重复 Application 名称的处理。
+//
 // MatrixGenerator generates the cartesian product of two sets of parameters. The parameters are defined by two nested
 // generators.
 type MatrixGenerator struct {
@@ -462,6 +549,11 @@ type OciFileGeneratorItem struct {
 	Exclude bool   `json:"exclude,omitempty" protobuf:"bytes,2,name=exclude"`
 }
 
+// 【导读】SCMProviderGenerator 通过各代码托管平台 API 枚举候选仓库（GitHub/GitLab/Bitbucket/BitbucketServer/Gitea/
+// AzureDevOps/AWSCodeCommit），Filters 为 AND 关系（仓库名/标签正则、路径存在/不存在、分支正则），CloneProtocol 控制
+// 生成仓库 URL 协议；Token 等凭据通过 SecretRef 间接引用，CA 通过 ConfigMapKeyRef 传入，避免敏感信息内联在 CR 中；
+// RequeueAfterSeconds 控制外部 API 轮询周期。CustomApiUrl 汇总各 provider 的自定义 API 地址，新增 provider 时必须同步维护。
+//
 // SCMProviderGenerator defines a generator that scrapes a SCMaaS API to find candidate repos.
 type SCMProviderGenerator struct {
 	// Which provider to use and config for it.
@@ -641,6 +733,11 @@ type SCMProviderGeneratorFilter struct {
 	BranchMatch *string `json:"branchMatch,omitempty" protobuf:"bytes,5,opt,name=branchMatch"`
 }
 
+// 【导读】PullRequestGenerator 轮询 PR/MR API（GitHub/GitLab/Gitea/Bitbucket/BitbucketServer/AzureDevOps），
+// 将每个匹配的 PR 展开为一组模板参数（如分支、targetBranch、number、head_sha 等），常用于 PR Preview 环境；
+// Filters 为 AND 关系（源分支/目标分支/标题正则），Labels/ExcludedLabels 按标签筛选；ContinueOnRepoNotFoundError
+// 允许仓库不存在时跳过而非整次生成失败；CustomApiUrl 汇总各 provider 自定义 API 地址，新增 provider 需同步维护。
+//
 // PullRequestGenerator defines a generator that scrapes a PullRequest API to find candidate pull requests.
 type PullRequestGenerator struct {
 	// Which provider to use and config for it.
@@ -834,6 +931,10 @@ type PluginInput struct {
 	Parameters PluginParameters `json:"parameters,omitempty" protobuf:"bytes,1,name=parameters"`
 }
 
+// 【导读】PluginGenerator 是 ApplicationSet 的外部扩展点：控制器读取 ConfigMapRef 指向的插件 ConfigMap
+// （其中声明命令或 HTTP 服务地址及协议版本），把 Input.Parameters 以 JSON（含 parameters 与 applicationSet 上下文）
+// 传入插件进程，插件返回参数列表 JSON 用于渲染；Values 仅作为模板参数，不会传给插件；RequeueAfterSeconds 控制重调周期。
+//
 // PluginGenerator defines connection info specific to Plugin.
 type PluginGenerator struct {
 	ConfigMapRef PluginConfigMapRef `json:"configMapRef" protobuf:"bytes,1,name=configMapRef"`
@@ -847,6 +948,15 @@ type PluginGenerator struct {
 	Values map[string]string `json:"values,omitempty" protobuf:"bytes,5,name=values"`
 }
 
+// 【导读】ApplicationSetStatus 是控制器观测到的状态聚合：
+// Conditions：CR 级别状态条件（ErrorOccurred/ParametersGenerated/ResourcesUpToDate/RolloutProgressing/InvalidRolloutConfig），
+// 由 SetConditions 按“已评估类型”做合并并重算 Health；
+// ApplicationStatus：逐个生成 Application 的渐进发布状态（ProgressiveSyncStatusCode：Waiting/Pending/Progressing/Healthy，
+// 以及所属 Step 与 TargetRevisions）；
+// Resources/ResourcesCount：受管子资源摘要（Resources 有条数上限，ResourcesCount 保留真实总数，避免 status 过大）；
+// Health：由 CalculateHealth 依据 Conditions 按优先级派生的整体健康度。
+// 上游由 controller 通过 status 子资源写回，下游供 UI/CLI 展示。
+//
 // ApplicationSetStatus defines the observed state of ApplicationSet
 type ApplicationSetStatus struct {
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
@@ -972,6 +1082,9 @@ type ApplicationSetTree struct {
 	Nodes []ResourceNode `json:"nodes,omitempty" protobuf:"bytes,1,rep,name=nodes"`
 }
 
+// 【导读】ApplicationSetTree 描述 ApplicationSet 与其直接子 Application 的树形视图；Normalize 按 FullName 升序排序节点，
+// 通过固定顺序使缓存对象可直接做深度比较，从而在 server/cache 层命中缓存时避免不必要的 Redis 请求。
+//
 // Normalize sorts applicationset tree nodes. The persistent order allows to
 // effectively compare previously cached app tree and allows to unnecessary Redis requests.
 func (t *ApplicationSetTree) Normalize() {
@@ -990,6 +1103,10 @@ func (a *ApplicationSet) RefreshRequired() bool {
 	return found
 }
 
+// 【导读】CalculateHealth 从 Conditions 派生 ApplicationSet 整体健康度：无任何条件时为 Unknown；
+// 只要 ErrorOccurred=True 立即返回 Degraded；其次 RolloutProgressing=True 返回 Progressing；
+// 再次 ResourcesUpToDate=True 返回 Healthy；否则返回 Unknown（等待判定）。该函数无副作用、纯计算，便于测试与复用。
+//
 // CalculateHealth derives the health status from the applicationset conditions.
 // Health is determined by priority:
 // 1. ErrorOccurred=True → Degraded
@@ -1045,6 +1162,16 @@ func (status *ApplicationSetStatus) CalculateHealth() HealthStatus {
 	}
 }
 
+// 【导读】SetConditions 实现条件的“按评估范围增量合并”状态机：evaluatedTypes 之外的类型原样保留（避免不同 reconcile
+// 分支互相覆盖条件），evaluated 类型以本次传入集合为准（缺失即删除）；同类型条件若 Message/Reason/Status/ObservedGeneration
+// 未变则沿用旧 LastTransitionTime，否则替换并刷新时间；最后按 Type/Status/Reason/Message/时间排序，保证序列化结果稳定
+// 便于比较，并调用 CalculateHealth 重算健康度（优先级：ErrorOccurred=True -> Degraded，RolloutProgressing=True ->
+// Progressing，ResourcesUpToDate=True -> Healthy，否则 Unknown）。
+// [学习思考] 6. 若两个 controller worker 并发更新同一 ApplicationSet 的 status 子资源，基于本地 status 副本调用
+// SetConditions 会发生什么？ResourceVersion 冲突重试时，未评估条件与 LastTransitionTime 的保留是否仍正确？
+// 另外 Health 派生优先级把 Error 置于最高，是否会出现“旧错误条件未清理导致长期 Degraded”的粘滞问题？
+// 提示：结合 status 子资源写回冲突处理、evaluatedTypes 传入范围与条件排序逻辑分析。
+//
 // SetConditions updates the applicationset status conditions for a subset of evaluated types.
 // If the applicationset has a pre-existing condition of a type that is not in the evaluated list,
 // it will be preserved. If the applicationset has a pre-existing condition of a type, status, reason that

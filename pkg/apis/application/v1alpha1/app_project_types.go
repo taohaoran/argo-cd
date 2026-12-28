@@ -1,5 +1,21 @@
 package v1alpha1
 
+// 【文件导读】
+// 1. 定位：本文件属于阶段 2（核心 CRD 数据模型：AppProject 多租户边界），定义 Argo CD v1alpha1 的 AppProject CR 顶层类型，
+//    以及多租户安全校验、源仓库/目标集群/资源白黑名单匹配、项目角色 Casbin 策略生成与 JWT Token 同步逻辑；服务于主链路 C
+//    （API/RBAC 校验）和主链路 A/B（Controller 权限与同步窗口校验）。AppProjectSpec、SyncWindow、ProjectRole 等内嵌结构
+//    定义在同包的 types.go 中，本文件主要承载 AppProject 自身的方法与校验不变量。
+// 2. 核心速览：AppProject / AppProjectList / AppProjectStatus；配置校验入口 ValidateProject；权限判定 IsGroupKindNamePermitted、
+//    IsLiveResourcePermitted、IsResourcePermitted、IsSourcePermitted、IsDestinationPermitted、IsAppNamespacePermitted；
+//    角色与策略 GetRoleByName、AddGroupToRole、RemoveGroupFromRole、NormalizePolicies、ProjectPoliciesString；
+//    JWT Token 管理 GetJWTTokenFromSpec、GetJWTToken、RemoveJWTToken、ValidateJWTTokenID、NormalizeJWTTokens。
+// 3. 上下游调用关系：server 的 project 服务在创建/更新 AppProject 时调用 ValidateProject，并调用 ProjectPoliciesString 将项目
+//    角色展开为 Casbin 策略；controller、gitops-engine 与 server 在同步/查询前调用 IsSourcePermitted、IsDestinationPermitted、
+//    IsGroupKindNamePermitted 等按项目边界裁剪权限；IsDestinationPermitted 通过 projectClusters 回调向外部查询项目作用域集群。
+// 4. 建议阅读顺序：先读 AppProject（理解多租户边界）→ ValidateProject（合法性与唯一性不变量）→ IsSourcePermitted /
+//    IsDestinationPermitted（glob 与否定模式语义）→ ProjectPoliciesString（项目级 RBAC 展开）→ NormalizeJWTTokens（新旧 Token
+//    存储兼容）。
+
 import (
 	"fmt"
 	"slices"
@@ -33,6 +49,14 @@ type AppProjectList struct {
 	Items           []AppProject `json:"items" protobuf:"bytes,2,rep,name=items"`
 }
 
+// 中文导读：AppProject 是 Argo CD 多租户隔离的核心 CRD，把“允许从哪些源仓库部署（SourceRepos）、可部署到哪些集群与命名空间
+// （Destinations）、可创建哪些资源（资源白/黑名单）、谁以什么权限操作（Roles/Policies）”四类边界收敛在 Spec 中；Status 仅
+// 存放按角色索引的 JWT Token。下方 +genclient/+kubebuilder/+k8s 指令供代码生成器产出客户端、CRD 与 DeepCopy，改动类型时需
+// 通过生成器同步生成代码而非手改产物。
+// [学习思考] AppProject 的权限边界依赖每次请求/同步时重新匹配 glob 白名单与否定模式，而不是在应用或资源上固化授权结果。
+// 当通配符、否定项（!）与“默认拒绝”叠加时，如果规则顺序或匹配逻辑改变，可能造成静默越权；应如何在测试中锁定这类安全不变量？
+// 提示：重点观察 IsSourcePermitted、isDestinationMatched 与 IsGroupKindNamePermitted 的短路返回条件。
+//
 // AppProject provides a logical grouping of applications, providing controls for:
 // * where the apps may deploy to (cluster whitelist)
 // * what may be deployed (repository whitelist, resource whitelist/blacklist)
@@ -162,6 +186,14 @@ func (proj *AppProject) ValidateJWTTokenID(roleName string, id string) error {
 	return nil
 }
 
+// 中文导读：ValidateProject 是 server 写入 AppProject 前的统一校验闸门，覆盖 Destinations、SourceNamespaces、SourceRepos、
+// Roles（角色名/策略/组名重复与格式）、SyncWindows（身份哈希唯一、自身合法性、至少命中应用/集群/命名空间之一）以及
+// DestinationServiceAccounts（禁用 '!'、glob 可编译、默认 SA 合法性、组合唯一）。任一失败即返回 gRPC status 错误，校验本身
+// 不修改接收者，可安全重试。
+// [学习思考] SyncWindow 以 HashIdentity 作为去重键，且校验规则会在版本升级中收紧；若历史 AppProject 已存在不合规或重复窗口，
+// 读写路径如何避免“升级即拒绝服务”，同时保证重试/多副本并发更新下的幂等性与一致性？
+// 提示：结合 HashIdentity 的字段来源、ValidateProject 的只读校验方式，以及 API server 的更新冲突重试机制思考。
+//
 // ValidateProject performs a set of consistency and validation checks on the AppProject specification.
 //
 // The validation rules include:
@@ -381,6 +413,13 @@ func (proj *AppProject) normalizePolicy(policy string) string {
 	return normalizedPolicy
 }
 
+// 中文导读：ProjectPoliciesString 将项目下每个角色展开为 Casbin 文本策略：为角色补一条“projects, get”基础权限，拼接
+// role.Policies 原始策略，并把 OIDC 组映射为 g 规则（组 → proj:<project>:<role>），最终由 server 侧 RBAC 引擎加载。
+// 因此 role/group/policy 中的逗号与换行都属于安全边界，必须依赖 ValidateProject 中的格式校验兜底。
+// [学习思考] 该函数通过字符串拼接生成多行 Casbin 策略，若角色名、组名或策略内容被外部写入并包含换行/逗号，是否可能注入
+// 额外策略行从而绕过项目边界？现有校验（validateRoleName、validateGroupName、validatePolicy）覆盖了哪些字符，还缺什么？
+// 提示：检查拼接分隔符（逗号、换行）与各验证函数允许的字符集，并考虑 OIDC 组名来自外部身份提供方时的信任边界。
+//
 // ProjectPoliciesString returns a Casbin formatted string of a project's policies for each role
 func (proj *AppProject) ProjectPoliciesString() string {
 	var policies []string
@@ -442,6 +481,8 @@ func (proj *AppProject) RemoveFinalizer() {
 	setFinalizer(&proj.ObjectMeta, ResourcesFinalizerName, false)
 }
 
+// 中文导读：globMatch 是权限匹配的基础原语。allowNegation=true 且 pattern 以 '!' 开头时，语义取反（不匹配才为 true）；
+// 单独 "*" 视为全匹配；其余交给 util/glob 按给定分隔符匹配，用于源仓库（按 '/' 分段）与目标集群/命名空间等场景。
 // globMatch matches a value with a glob pattern
 func globMatch(pattern string, val string, allowNegation bool, separators ...rune) bool {
 	if allowNegation && isDenyPattern(pattern) {
@@ -454,6 +495,13 @@ func globMatch(pattern string, val string, allowNegation bool, separators ...run
 	return glob.Match(pattern, val, separators...)
 }
 
+// 中文导读：IsSourcePermitted 判断应用源仓库 URL 是否命中项目 SourceRepos 白名单。它先用 git.NormalizeGitURL 归一化目标
+// 与规则（消除 .git 后缀、协议/大小写差异），再逐条 globMatch；任一否定规则命中立即返回 false，否则必须至少命中一条
+// 肯定规则才放行（默认拒绝）。RepoURL 匹配按 '/' 分段，避免跨路径通配。
+// [学习思考] 该函数先对规则取反再交给 globMatch，而 globMatch 内部又会对 '!' 取反；这种双层否定在规则顺序变化或同时存在
+// 肯定/否定模式时是否始终等价于集合差？另外 URL 归一化若与真实拉取地址不一致，会不会导致“校验通过但拉取另一地址”的 TOCTOU？
+// 提示：跟踪 isDenyPattern 与 globMatch 两条取反路径，以及 git.NormalizeGitURL 的幂等性。
+//
 // IsSourcePermitted validates if the provided application's source is a one of the allowed sources for the project.
 func (proj AppProject) IsSourcePermitted(src ApplicationSource) bool {
 	srcNormalized := git.NormalizeGitURL(src.RepoURL)
@@ -479,6 +527,9 @@ func (proj AppProject) IsSourcePermitted(src ApplicationSource) bool {
 	return anySourceMatched
 }
 
+// 中文导读：IsDestinationPermitted 校验目标集群与命名空间是否在项目 Destinations 允许范围内；destCluster 为空直接拒绝。
+// 当项目开启 PermitOnlyProjectScopedClusters 时，即使规则匹配成功，仍会通过 projectClusters 回调拉取项目作用域集群并
+// 要求目标集群在列表中，从而把“规则允许”收敛为“显式绑定到本项目”。回调出错会向上返回错误而非静默放行。
 // IsDestinationPermitted validates if the provided application's destination is one of the allowed destinations for the project
 func (proj AppProject) IsDestinationPermitted(destCluster *Cluster, destNamespace string, projectClusters func(project string) ([]*Cluster, error)) (bool, error) {
 	if destCluster == nil {
@@ -543,6 +594,14 @@ func isDenyPattern(pattern string) bool {
 	return strings.HasPrefix(pattern, "!")
 }
 
+// 中文导读：NormalizeJWTTokens 处理 AppProject JWT Token 的历史兼容与状态归一：旧版本把 Token 存在 spec.roles[].jwtTokens，
+// 新版本存放在 status.jwtTokensByRole。它先为缺 ID 的 Token 用 IssuedAt 补 ID，再通过 syncJWTTokenBetweenStatusAndSpec
+// 合并去重（以 ID 为键）、按 IssuedAt 倒序排序、让 Spec 与 Status 保持一致方向（返回是否发生变更，供上层决定是否回写）。
+// [学习思考] 该函数同时改写 Spec 与 Status，而 Status 通常由 controller 维护、Spec 由用户/CLI 写入；双向同步遇到并发更新
+// 或删除角色时，如何避免丢 Token 或把已吊销 Token 写回？返回值 needNormalize 被上层用于触发持久化，若进程在内存修改后
+// 回写失败，下一次加载是否仍能幂等收敛？
+// 提示：关注 syncJWTTokenBetweenStatusAndSpec 的合并策略（jwtTokensCombine 取并集）与对多余角色的删除逻辑。
+//
 // NormalizeJWTTokens normalizes JWT Tokens
 func (proj *AppProject) NormalizeJWTTokens() bool {
 	needNormalize := false

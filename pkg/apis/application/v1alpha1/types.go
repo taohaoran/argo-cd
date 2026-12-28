@@ -1,5 +1,18 @@
 package v1alpha1
 
+// 【文件导读】
+// 定位：本文件是 Argo CD 3.8.0 Application CRD 的唯一权威数据模型定义，属于学习阶段 2（核心 CRD 数据模型）。
+// 它同时是主链路 A（controller 调谐）、B（sync 同步）、C（server API）、D（ApplicationSet 生成）共享的核心数据枢纽。
+// 速览：Application / ApplicationSpec 描述期望状态；ApplicationSource、ApplicationSources、SourceHydrator 描述来源；
+// SyncPolicy、RetryStrategy、SyncStrategy 描述同步策略；ApplicationStatus、SyncStatus、ComparedTo、
+// Operation、OperationState、SyncOperationResult、ResourceStatus、HealthStatus 描述观测与执行状态；
+// 文件后半部分还包含 AppProject、Cluster、SyncWindows 等项目级与集群级类型及辅助方法。
+// 上下游：controller 读写 spec/operation 并回写 status；server 通过 API 序列化/更新该对象；reposerver 读取 ApplicationSource；
+// gitops-engine 复用 synccommon 的枚举与结果类型；ApplicationSet 生成并维护同构的 Application 对象。
+// 建议阅读顺序：先看 Application -> ApplicationSpec -> ApplicationSource/GetSources -> ApplicationStatus -> Operation/OperationState
+// -> SyncPolicy/RetryStrategy -> SyncOperationResult -> ResourceStatus/HealthStatus -> Application 的 finalizer 与 SetConditions 方法。
+// 注意：本文件含大量 +kubebuilder/+k8s/+genclient/protobuf 指令注释，修改注释时不得打断指令与类型定义的紧邻关系。
+
 import (
 	"crypto/tls"
 	"crypto/x509"
@@ -62,6 +75,13 @@ import (
 // for frontend abstraction (AbstractApplication), but spec and status have different types.
 // Operation is Application-specific and not present in ApplicationSet.
 
+// 【核心类型】Application：Argo CD 的顶层 CRD 对象，串联期望状态（Spec）、观测状态（Status）与一次性操作请求（Operation）。
+// Spec 由用户/ApplicationSet 声明，Status 由 controller 独占写回，Operation 通常由 API server 写入、controller 消费并转入
+// Status.OperationState。三者分离使得“用户意图”“控制器回写”“同步指令”可以独立更新；与 ApplicationSet 共享基础字段结构以支持前端抽象。
+// [学习思考] 同一 Application 上用户触发 sync（写 operation）与 controller 调谐回写 status 可能并发发生，为什么把 Operation 放在 spec/status
+// 之外的顶层字段，而不是直接复用 Status.OperationState？从 resourceVersion 乐观锁与冲突重试角度思考这样拆分带来了什么好处与代价。
+// 提示：API server 通过 UPDATE 写入 operation 字段；controller 只需 patch status，避免覆盖彼此。
+//
 // Application is a definition of Application resource.
 // +genclient
 // +genclient:noStatus
@@ -79,6 +99,10 @@ type Application struct {
 	Operation         *Operation                                             `json:"operation,omitempty" protobuf:"bytes,4,opt,name=operation"` // Application-only: not in ApplicationSet
 }
 
+// 【核心类型】ApplicationSpec：声明“要把哪里的清单部署到哪个集群/命名空间”，是调谐与同步的输入。
+// 关键字段：Source/Sources（单源与多源互斥，SourceHydrator 提供“先生成 hydration 提交再同步”的新模式）、Destination（集群 Server/Name + Namespace）、
+// Project（RBAC 与资源白名单边界）、SyncPolicy（自动同步与重试）、IgnoreDifferences（比较阶段忽略字段）、RevisionHistoryLimit（历史截断上限）。
+// 跨模块：controller 依据 spec 驱动 compare/sync；server 做准入校验；reposerver 按 source 拉取与渲染清单。
 // ApplicationSpec represents desired application state. Contains link to repository with application definition and additional parameters link definition revision.
 type ApplicationSpec struct {
 	// Source is a reference to the location of the application's manifests or chart
@@ -198,6 +222,9 @@ func (e Env) Envsubst(s string) string {
 	})
 }
 
+// 【核心类型】ApplicationSource：描述单个清单来源（Git 仓库或 Helm/OCI 仓库），包含 TargetRevision、Path/Chart
+// 以及 Helm/Kustomize/Directory/Plugin 四选一的定制参数。Ref/Name 用于多源间引用与界面展示，TagPrefix 用于按前缀过滤语义化版本 tag。
+// 该结构会被 reposerver 解析为具体渲染参数，并作为 SyncOperationResult.Source 记录用于自动同步比较。
 // ApplicationSource contains all required information about the source of an application
 type ApplicationSource struct {
 	// RepoURL is the URL to the repository (Git or Helm) that contains the application manifests
@@ -284,6 +311,11 @@ func (spec *ApplicationSpec) GetHydrateToSource() ApplicationSource {
 	return ApplicationSource{}
 }
 
+// 【关键方法】GetSources：统一三种来源形态（SourceHydrator、多源 Sources、单源 Source）的读取入口，返回规范化后的源列表。
+// GetSource/GetSources/HasMultipleSources 的判定顺序保证了互斥不变量：SourceHydrator 存在时忽略 Sources/Source，多源存在时忽略单源。
+// [学习思考] 为什么所有下游（比较、同步、历史记录）都应通过 GetSources 而不是直接读 field？如果某个调用方直接访问 spec.Sources 而忽略
+// SourceHydrator 分支，会在哪些场景产生“同步了旧的 dry 源而非最新的 hydrated 源”这类一致性 bug？
+// 提示：Hydrator 把同步源重定向到 hydration 分支，直接读字段会绕过这层重定向。
 func (spec *ApplicationSpec) GetSources() ApplicationSources {
 	if spec.SourceHydrator != nil {
 		return ApplicationSources{spec.SourceHydrator.GetSyncSource()}
@@ -1267,6 +1299,12 @@ var (
 	ResourceHealthLocationAppTree ResourceHealthLocation = "appTree"
 )
 
+// 【核心类型】ApplicationStatus：controller 观测与调谐结果的持久化视图，包含资源状态列表、Sync/Health 摘要、
+// 同步历史、Conditions、ReconciledAt、当前 OperationState 以及 SourceHydrator 状态与回滚恢复信息。
+// 该结构是只读派生状态，不应作为期望输入；FindResource/GetRevisions/SetConditions 等辅助方法基于它做查询与条件合并。
+// [学习思考] 开启 rollback-aware 自动同步后，为什么需要在 Status 里持久化 RolledBackRevision 与 AutoSyncResumeCode，并要求后续 Git 提交
+// 携带匹配的 Argocd-Resume trailer 才恢复自动同步？直接从“当前 revision != 回滚前 revision”恢复自动同步会导致什么死循环？
+// 提示：期望状态仍指向旧 revision，若无“已人工确认”的提交信号，controller 会立刻把回滚版本再次同步回去。
 // ApplicationStatus contains status information for the application
 type ApplicationStatus struct {
 	// Resources is a list of Kubernetes resources managed by this application
@@ -1416,6 +1454,8 @@ type OperationInitiator struct {
 	Automated bool `json:"automated,omitempty" protobuf:"bytes,2,opt,name=automated"`
 }
 
+// 【核心类型】Operation：一次同步/回滚请求的输入信封，包含 Sync 参数、发起人、说明信息与重试策略。
+// 由用户或自动化写入 Application.Operation，controller 消费后生成 Status.OperationState，并最终在完成后写回历史。
 // Operation contains information about a requested or running operation
 type Operation struct {
 	// Sync contains parameters for the operation
@@ -1484,6 +1524,9 @@ func (r SyncOperationResource) Compare(name string, namespace string, gvk schema
 	return false
 }
 
+// 【核心类型】SyncOperation：单次同步的具体参数，覆盖 revision、Prune/DryRun、SyncStrategy、资源过滤列表与局部 source 覆盖。
+// Resources/Exclude 决定同步波次的筛选范围，SelfHealAttemptsCount 记录自愈尝试次数，RolledBackFromRevision(s) 标识回滚操作来源。
+// 它由 server 构造，controller/sync 引擎按 SyncStrategy 转化为 apply 或 hook 执行计划。
 // SyncOperation contains details about a sync operation.
 type SyncOperation struct {
 	// Revision is the revision (Git) or chart version (Helm) which to sync the application to
@@ -1540,6 +1583,11 @@ func (o *SyncOperation) IsApplyStrategy() bool {
 	return o.SyncStrategy != nil && o.SyncStrategy.Apply != nil
 }
 
+// 【核心类型】OperationState：正在执行或刚结束操作的运行时快照，Phase 来自 gitops-engine 的 OperationPhase，
+// SyncResult 保存逐资源结果，RetryCount/StartedAt/FinishedAt 支撑重试与超时判定。controller 在每个调谐周期据此推进状态机。
+// [学习思考] 自动同步失败重试时，controller 如何判断一次失败属于“同一次 Operation 的重试”而不是“用户新发起的 Operation”？
+// 如果重试次数与已同步资源结果没有正确持久化，重试可能重复执行 hook 或跳过本应重做的资源，请结合 OperationState 字段与 NextRetryAt 思考幂等边界。
+// 提示：请求内容与 OperationState.Operation 的比对、RetryCount 递增以及 SyncResult 的记录共同决定是否需要重新开始。
 // OperationState contains information about state of a running operation
 type OperationState struct {
 	// Operation is the original requested operation
@@ -1607,6 +1655,13 @@ type ManagedNamespaceMetadata struct {
 	Annotations map[string]string `json:"annotations,omitempty" protobuf:"bytes,2,opt,name=annotations"`
 }
 
+// 【核心类型】SyncPolicy：应用级同步行为策略，控制自动同步（Automated）、全局 syncOptions、失败重试（Retry）、
+// 托管命名空间元数据以及手动同步默认值（ManualDefaults）。大量字段使用指针以区分“未设置”和“显式 false”，
+// 并配合 IsZero 做对象存在性判断（新增字段时需同步更新 IsZero，否则会被误判为空策略而丢失）。
+// [学习思考] 该结构混用了“nil 默认 false”（如 SyncPolicyAutomated.GetPrune）与“nil 默认 true”（如 ManualDefaults.GetPrune）两种指针默认语义。
+// 当用户只为 manualDefaults.force 写值时，为什么必须显式构造 prune:false（见 NewSyncPolicyManualDefaults）？请分析这种“零值不等于默认值”
+// 设计对 CRD 向后兼容与序列化/反序列化往返稳定性的影响。
+// 提示：省略字段与显式 false 在 JSON merge/CRD preserving unknown fields 下可能不可区分，默认值方向不一致会悄然改变删除行为。
 // SyncPolicy controls when a sync will be performed in response to updates in git
 type SyncPolicy struct {
 	// Automated will keep an application synced to the target revision
@@ -1762,6 +1817,8 @@ func (m *SyncPolicyManualDefaults) SyncStrategy() *SyncStrategy {
 	return &SyncStrategy{Hook: &SyncStrategyHook{Force: force}}
 }
 
+// 【核心类型】RetryStrategy：定义失败同步的重试次数上限（Limit）、指数退避参数（Backoff）及重试时是否刷新 revision（Refresh）。
+// 被 Operation.Retry 与 SyncPolicy.Retry 复用，controller 在 decide retry 时调用 NextRetryAt 写入下一次可重试时间。
 // RetryStrategy contains information about the strategy to apply when a sync failed
 type RetryStrategy struct {
 	// Limit is the maximum number of attempts for retrying a failed sync. If set to 0, no retries will be performed.
@@ -1785,6 +1842,11 @@ func parseStringToDuration(durationString string) (time.Duration, error) {
 	return suspendDuration, nil
 }
 
+// 【关键方法】NextRetryAt：按 timeToWait = duration * factor^retryCounts 计算下一次重试时间，并用 MaxDuration 封顶；
+// duration/maxDuration 支持纯数字（按秒）与 Go duration 字符串。注意 retryCounts 从 0 起算，首次重试等待即 base duration。
+// [学习思考] 当 RetryStrategy.Refresh=true 时，重试会拉取最新 revision，使重试输入不再与首次尝试相同；这与“失败操作应可重放”的幂等假设
+// 存在张力。请结合 Previous result（SyncResult）与 Wave 顺序，思考刷新 revision 重试时哪些资源不应被重复创建/执行 hook。
+// 提示：已成功资源的结果记录、hook 的不可重入性以及过期 revision 的比对是判断能否安全续跑的关键。
 // NextRetryAt calculates the earliest time the next retry should be performed on a failing sync
 func (r *RetryStrategy) NextRetryAt(lastAttempt time.Time, retryCounts int64) (time.Time, error) {
 	maxDuration := DefaultSyncRetryMaxDuration
@@ -1980,6 +2042,9 @@ type ChartDetails struct {
 	Maintainers []string `json:"maintainers,omitempty" protobuf:"bytes,3,opt,name=maintainers"`
 }
 
+// 【核心类型】SyncOperationResult：一次同步的执行结果快照，包含逐资源结果（ResourceResults）、执行的 revision(s)、
+// 当时的 source(s) 快照以及托管命名空间元数据。Source/Sources 快照用于自动同步判断“上次同步是否对应同一份期望输入”。
+// ResourceResults.Find/PruningRequired 等辅助方法支撑后续对比与剪枝提示。
 // SyncOperationResult represent result of sync operation
 type SyncOperationResult struct {
 	// Resources contains a list of sync result items for each individual resource in a sync operation
@@ -2172,6 +2237,12 @@ type ComparedTo struct {
 	IgnoreDifferences IgnoreDifferences `json:"ignoreDifferences,omitempty" protobuf:"bytes,4,opt,name=ignoreDifferences"`
 }
 
+// 【核心类型】SyncStatus：应用级比较结果摘要，Status 为 Synced/OutOfSync/Unknown/空，ComparedTo 记录本次比较实际使用的
+// source、destination 与 ignoreDifferences 快照（由 BuildComparedToStatus 构造），Revision/Revisions 为被比较的版本。
+// 跨模块：controller 比较阶段写入，server/UI 据此展示同步状态，自动同步判断依赖 ComparedTo 是否仍匹配当前 spec。
+// [学习思考] 为什么 SyncStatus 需要保存 ComparedTo 快照，而不只是 Status + Revision？当用户修改 IgnoreDifferences 或 Destination 后，
+// 旧比较结果在什么时刻失效？如果把 IgnoreDifferences 视为 Server-side 行为忽略的字段，快照不一致时 controller 应如何触发重比较？
+// 提示：compare 是昂贵操作，缓存必须带上“比较输入指纹”；CanSync/AutoSync 需要知道比较是否针对当前期望状态。
 // SyncStatus contains information about the currently observed live and desired states of an application
 type SyncStatus struct {
 	// Status is the sync state of the comparison
@@ -2459,6 +2530,11 @@ func (n *ResourceNode) GroupKindVersion() schema.GroupVersionKind {
 	}
 }
 
+// 【核心类型】ResourceStatus：单个受管 Kubernetes 资源在 ApplicationStatus.Resources 中的状态条目，记录 GVK/命名空间/名称、
+// 同步状态、健康状态、是否为 Hook、是否需要剪枝、SyncWave 波次以及删除确认标记。它是同步计划排序与 UI 展示的基础。
+// [学习思考] SyncWave 决定资源应用顺序（值小者先应用），而 RequiresPruning 的资源在同步阶段被删除。当同一资源既有 Hook 属性又处于
+// 中间波次且同步失败需要重试时，如何保证“先建后删”的波次语义与幂等性不被破坏？请思考状态字段如何被 controller 重建而非信任旧值。
+// 提示：ResourceStatus 是派生数据，每次比较/同步都应重新计算，避免旧波次或旧 Hook 标记残留导致错误排序。
 // ResourceStatus holds the current synchronization and health status of a Kubernetes resource.
 type ResourceStatus struct {
 	// Group represents the API group of the resource (e.g., "apps" for Deployments).
@@ -4083,6 +4159,13 @@ type ApplicationDestinationServiceAccount struct {
 	DefaultServiceAccount string `json:"defaultServiceAccount" protobuf:"bytes,3,opt,name=defaultServiceAccount"`
 }
 
+// 【核心方法】Application 的期望状态控制与生命周期辅助方法：通过注解判断 Refresh/Hydrate 请求（IsRefreshRequested/IsHydrateRequested），
+// 通过 finalizer 管理 PreDelete/PostDelete 钩子阶段与级联删除传播策略（CascadedDeletion/SetCascadedDeletion/GetPropagationPolicy），
+// 并通过 ReconciledAt 判断状态是否过期（Expired）。状态更新入口为 SetConditions，资源查找入口为 FindResource。
+// [学习思考] 注解（refresh/hydrate 请求）与 finalizer（删除钩子与级联策略）都是对 ObjectMeta 的读-改-写。若用户刚写入新的 refresh 注解，
+// 而 controller 恰好基于旧对象执行清除注解并 Update，会发生什么？应从乐观并发（resourceVersion 冲突重试）、注解比较后条件清除
+// 以及 finalizer 增删幂等性三方面给出你的修复思路。
+// 提示：controller 的 patch/update 若基于陈旧快照，会覆盖并发的用户请求；finalizer 操作应基于最新对象或在冲突时重读重试。
 // CascadedDeletion indicates if the deletion finalizer is set and controller should delete the application and it's cascaded resources
 func (app *Application) CascadedDeletion() bool {
 	return slices.ContainsFunc(app.Finalizers, isPropagationPolicyFinalizer)
@@ -4213,6 +4296,12 @@ func (app *Application) IsFinalizerPresent(finalizer string) bool {
 	return getFinalizerIndex(app.ObjectMeta, finalizer) > -1
 }
 
+// 【关键方法】SetConditions：按“已评估类型集合”合并 ApplicationStatus.Conditions。
+// 未被 evaluatedTypes 覆盖的旧条件会被保留；被覆盖但本次未出现的旧条件会被移除；同类型同 Message 的条件沿用原 LastTransitionTime
+// 以避免无意义的时间跳动，最后按 Type/Message/时间排序以保证输出稳定、便于状态比较与测试断言。
+// [学习思考] 为什么更新条件时需要区分 LastTransitionTime 是否真正变化？如果每次 reconciler 都刷新时间戳，会如何影响
+// optimistic concurrency（status 反复变化）、事件去重和异常恢复判断？同时，evaluatedTypes 若漏传某个类型会留下陈旧错误条件，请思考如何保证调用方不漏评估。
+// 提示：不必要的时间戳变化会放大 status patch 频率并使“持续错误的起始时间”丢失，影响告警与排障。
 // SetConditions updates the application status conditions for a subset of evaluated types.
 // If the application has a pre-existing condition of a type that is not in the evaluated list,
 // it will be preserved. If the application has a pre-existing condition of a type that

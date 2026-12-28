@@ -1,5 +1,23 @@
 package common
 
+// 【文件导读】
+// 1）定位：本文件属于阶段 1（全局契约、常量与组件协议定义），是主链路 A/B/C/D 的公共基础，
+//    集中定义 Argo CD 3.8.0 各组件共享的硬编码契约：组件二进制名、内部服务地址与端口、
+//    ConfigMap/Secret 资源名、Kubernetes 标签/注解键（tracking-id、compare-options、secret-type 等）、
+//    环境变量（Git 重试、控制器分片、gRPC、凭据缓存时长等）、默认超时与安全日志分级。
+//    这些常量被 controller、repo-server、server、applicationset-controller、CLI 及安装清单共同依赖，
+//    实质上是一份隐式协议：改动键名或默认值会同时影响升级兼容性与已部署资源。
+// 2）核心内容速览：主体是分组 const（二进制名、默认地址/端口、ConfigMap/Secret 名、标签注解、
+//    环境变量、路径约定、安全日志字段与 CWE 编号），以及若干从环境变量读取配置的辅助函数
+//    （GetGnuPGHomePath、GetPluginSockFilePath、GetCMPChunkSize、GetCMPWorkDir、
+//    GetGRPCKeepAliveEnforcementMinimum/Time、GetChangePasswordSSOTokenMaxAge）和
+//    SetOptionalRedisPasswordFromKubeConfig、ErrTokenVerification 等通用错误/包级变量。
+// 3）上下游关系：上游由各组件启动参数解析与 util/env 读取；下游被 controller、server、repo-server、
+//    cmp-server、applicationset-controller、util/* 与 e2e 测试引用；资源名与镜像内路径需与
+//    manifests/ 下的安装清单保持一致。
+// 4）建议阅读顺序：先看 Command* 与 ConfigMap/Secret 名称，再看标签/注解契约与 Env 变量，
+//    最后阅读各 Get* 配置解析函数，体会“环境变量优先、非法值回退默认”的统一约定。
+
 import (
 	"context"
 	"errors"
@@ -21,6 +39,8 @@ import (
 )
 
 // Argo CD component names
+// 各组件可执行文件（二进制）名称的统一常量，供进程拉起、容器 entrypoint、
+// CLI 子进程调用与日志标识复用，属于安装清单与代码之间的硬编码契约。
 const (
 	CommandCLI                      = "argocd"
 	CommandApplicationController    = "argocd-application-controller"
@@ -48,6 +68,9 @@ const (
 )
 
 // Kubernetes ConfigMap and Secret resource names which hold Argo CD settings
+// Argo CD 所有配置类 ConfigMap/Secret 的固定名称（argocd-cm、argocd-secret、RBAC、TLS、GPG、
+// 分片映射等）。这些名称同时被安装清单（manifests/）、控制器与 API Server 的 Settings 管理器引用，
+// 重命名或修改键名会破坏已有集群的升级兼容性。
 const (
 	ArgoCDConfigMapName              = "argocd-cm"
 	ArgoCDSecretName                 = "argocd-secret"
@@ -124,6 +147,13 @@ const (
 )
 
 // Argo CD application related constants
+// 应用级协议常量：Cookie 名称与有效期、凭据缓存时长、密码规则、控制器分片算法标识与心跳重试次数。
+// 其中分片算法字符串（legacy/round-robin/consistent-hashing）会写入环境变量与 ConfigMap，
+// 属于跨版本必须保持稳定的枚举值。
+// [学习思考] 在滚动升级期间，新旧版本的 application-controller 可能同时消费同一份分片映射，
+// 若把算法从 legacy 切到 round-robin 或 consistent-hashing，集群到分片的归属会如何漂移？
+// 为什么默认值仍保留为 LegacyShardingAlgorithm？
+// 提示：结合 AppControllerHeartbeatUpdateRetryCount 与“最小化分片/集群增删时的映射变化”目标思考。
 const (
 	// ArgoCDAdminUsername is the username of the 'admin' user
 	ArgoCDAdminUsername = "admin"
@@ -198,6 +228,16 @@ const (
 )
 
 // Resource metadata labels and annotations (keys and values) used by Argo CD components
+// 资源跟踪与行为控制相关的标签/注解键契约：
+// - LabelKeyAppInstance / AnnotationKeyAppInstance（tracking-id）用于把活集群中的资源归属到某个 Application；
+// - LabelKeySecretType 及其取值区分 cluster/repository/repo-creds/repository-write 等 Secret 角色；
+// - AnnotationKeyAppSkipReconcile、AnnotationKeyIgnoreDifferences、AnnotationCompareOptions、
+//   AnnotationIgnoreHealthCheck 等用于控制 diff、健康评估与调和行为；
+// - AnnotationKeyLinkPrefix 为 UI 外链扩展点，AnnotationKeyManagedBy 标记 Argo CD 管理的资源。
+// 这些键被 controller 写入资源元数据、被 UI/CLI 反向解析，任意改动都会影响存量资源识别。
+// [学习思考] 若用户手动删掉资源上的 tracking-id 注解或将其改写成另一个 Application 的名称，
+// 会出现什么一致性风险（例如两个 Application 争抢同一资源、级联删除误伤）？
+// 提示：对比基于标签（app.kubernetes.io/instance）与基于 tracking-id 的资源归属判定优先级。
 const (
 	// LabelKeyAppInstance is the label key to use to uniquely identify the instance of an application
 	// The Argo CD application name is used as the instance name
@@ -277,6 +317,9 @@ const (
 )
 
 // Environment variables for tuning and debugging Argo CD
+// 运行时调优与调试环境变量名清单：Git 重试策略、manifest 生成失败后的暂停节流、控制器副本/分片/
+// 心跳、gRPC 消息大小与保活、日志格式、凭据缓存时长、API Server/Repo Server 组件名等。
+// 大部分变量由 util/env 解析并在非法时回退到默认值，供 Chart 与 ConfigMap 注入。
 const (
 	// EnvVarSSODebug is an environment variable to enable additional OAuth debugging in the API server
 	EnvVarSSODebug = "ARGOCD_SSO_DEBUG"
@@ -426,6 +469,9 @@ const (
 	DefaultRedisHaProxyName          = "argocd-redis-ha-haproxy"
 )
 
+// 以下 Get* 函数统一遵循“环境变量优先、未设置或非法时回退默认值”的约定，
+// 便于不同部署形态（本地进程、容器、Chart values）覆盖默认路径与参数。 
+
 // GetGnuPGHomePath retrieves the path to use for GnuPG home directory, which is either taken from GNUPGHOME environment or a default value
 func GetGnuPGHomePath() string {
 	gnuPgHome := os.Getenv(EnvGnuPGHome)
@@ -473,6 +519,11 @@ const (
 )
 
 // gRPC settings
+// gRPC 保活强制策略：最低保活间隔默认 10s，可由 ARGOCD_GRPC_KEEP_ALIVE_MIN 覆盖；
+// 客户端发送间隔取强制下限的 2 倍，避免网络抖动触发服务端 ENHANCE_YOUR_CALM 限流错误。
+// [学习思考] 为什么把 client keepalive time 设为 enforcement minimum 的 2 倍，而不是等于它？
+// 若服务端把最小值调小、客户端仍按旧值发送，会有什么后果？
+// 提示：考虑时钟漂移、网络抖动与服务端 gRPC KeepaliveEnforcementPolicy 的判定逻辑。
 const (
 	defaultGRPCKeepAliveEnforcementMinimum = 10 * time.Second
 )
@@ -525,6 +576,12 @@ const (
 	RedisInitialCredentialsKey = "auth"
 )
 
+// SetOptionalRedisPasswordFromKubeConfig 从 Argo CD 所在命名空间的 `argocd-redis` Secret 中读取
+// 键 `auth`，写入 redis.Options.Password；Secret 缺失或缺少该键时返回错误而非静默降级，
+// 以保证启用 Redis 认证时不会以空密码连接。kubeClient 使用接口类型便于单测注入 fake client。
+// [学习思考] 该函数名带 "Optional"，但在 Secret 缺失或不含 auth 键时却直接返回错误，
+// 这对使用无密码 Redis 的部署意味着什么？若改成“找不到就跳过”会引入哪些安全边界问题？
+// 提示：区分“未启用认证”与“启用了认证但读不到密钥”两种状态，考虑启动期 fail-closed 与运行期被静默降级。
 /*
 SetOptionalRedisPasswordFromKubeConfig sets the optional Redis password if it exists in the k8s namespace's secrets.
 
@@ -546,6 +603,9 @@ func SetOptionalRedisPasswordFromKubeConfig(ctx context.Context, kubeClient kube
 	return nil
 }
 
+// GetChangePasswordSSOTokenMaxAge 解析改密场景下 SSO 令牌的最大有效期：
+// 优先读取 ARGOCD_SSO_TOKEN_MAX_AGE，解析失败或非正值回退默认 5 分钟，超过上限则截断为 10 分钟，
+// 通过“上下界夹紧 + 默认回退”避免配置错误导致改密流程全部失败或令牌长期有效。
 // GetChangePasswordSSOTokenMaxAge returns the maximum age for SSO tokens when changing passwords.
 // It checks the environment variable ARGOCD_SSO_TOKEN_MAX_AGE first,
 // and falls back to the default value of 5 minutes if not set or invalid.
