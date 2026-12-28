@@ -1,5 +1,32 @@
 package repository
 
+// 【文件导读】
+// 1）定位：本文件属于阶段 3A（RepoServer 核心清单生成引擎），对应主链路 A 的中后段：
+//    Git/OCI/Helm 源解析与拉取 -> checkout/解包与越界符号链接检查 -> Helm/Kustomize/Jsonnet/CMP
+//    多渲染器生成清单 -> 缓存读写与并发限流 -> 返回 apiclient.ManifestResponse。
+//    Service 实现 ManifestService 的大部分 RPC，是 controller 调和每个 Application 时
+//    获取期望状态（desired manifests）的核心入口。
+// 2）核心结构体/入口函数速览：
+//    - Service：持有临时路径池、repo 级锁、manifest 缓存、并发信号量与各类客户端工厂；
+//    - RepoServerInitConstants / operationSettings：repo-server 启动配置与单次请求的
+//      noCache、并发与限流语义；
+//    - GenerateManifest / GenerateManifestWithFiles：gRPC 入口（仓库源 / 客户端直传文件流）；
+//    - runRepoOperation：统一的“解析 revision -> 查缓存 -> 拿并发槽 -> 拉取/解包/加锁 checkout ->
+//      二次查缓存 -> 执行 operation”骨架；
+//    - ManifestResponsePromise / runManifestGen / runManifestGenAsync / getManifestCacheEntry：
+//      异步生成、Promise 通道、manifest 缓存与失败暂停状态机；
+//    - GenerateManifests：按源类型分派 Helm/Kustomize/Plugin/Directory 并注入 resource tracking；
+//    - findManifests / getPotentiallyValidManifests / confinedImporter：目录遍历、合并大小上限、
+//      符号链接与 Jsonnet import 的仓库边界防护；
+//    - runConfigManagementPluginSidecars / generateManifestsCMP：通过 gRPC 流与 CMP sidecar 通信；
+//    - checkoutRevision：Git 工作区检出、sparse-checkout 状态同步与 fetch 策略。
+// 3）上下游关系：上游由 reposerver/server.go 的 gRPC 服务层调用，并依赖 util/git、util/helm、
+//    util/oci、util/kustomize、util/cmp、reposerver/cache、util/sourceintegrity；下游产物
+//    ManifestResponse 供 controller 做 diff/sync，缓存条目还被 app details、revision metadata
+//    及 UpdateRevisionForPaths 等路径增量接口复用。
+// 4）建议阅读顺序：先看 Service 与 NewService 了解依赖与并发设施，再沿 GenerateManifest ->
+//    runRepoOperation -> runManifestGen(Async) -> getManifestCacheEntry -> GenerateManifests 走通
+//    一次完整生成；最后按需阅读 findManifests/confinedImporter/CMP/checkoutRevision 等安全与性能边界。
 import (
 	"bytes"
 	"context"
@@ -88,6 +115,19 @@ var ErrExceededMaxCombinedManifestFileSize = errors.New("exceeded max combined m
 
 var tracer = otel.Tracer("github.com/argoproj/argo-cd/v3/reposerver/repository")
 
+// Service 是 repo-server 清单服务的进程内单例，所有生成、详情、路径变更检测请求共享它。
+// 关键字段：
+// - gitRepoPaths/chartPaths/ociPaths：按 repo 随机化的临时目录池，隔离并发请求的落盘路径；
+// - repoLock：按工作区路径 + revision 的进程内锁，配合 allowConcurrent 决定能否复用同一份 checkout；
+// - cache：manifest 与 revision 级缓存（可落在 Redis）；symlinksState：越界符号链接校验结果的内存缓存；
+// - parallelismLimitSemaphore 与 metricsServer：并发生成限流、排队等待耗时观测；
+// - newGitClient/newOCIClient/newHelmClient：客户端工厂，便于测试注入，并确保 Helm 客户端共享进程级锁；
+// - now：可注入时钟，使“失败后暂停生成”的过期判断可测试。
+// 不变量：Service 自身不持有某个请求的临时状态，所有请求级状态经参数或闭包传递。
+// [学习思考] Service 的 repoLock、symlinksState 与部分缓存都是进程内状态，而 repo-server 常以多副本部署；
+// 同一仓库同一 revision 的并发请求可能落到不同副本。这会给“checkout 并发复用”“符号链接校验缓存”
+// 以及“manifest 生成失败暂停”带来什么语义变化？哪些状态必须依赖共享缓存（Redis）而非本地内存？
+// 提示：对比 repoLock 的 allowConcurrent 复用、symlinksState 的 noCache 绕过，以及 manifest 缓存写入 Redis 的分工。
 // Service implements ManifestService interface
 type Service struct {
 	gitCredsStore             git.CredsStore
@@ -110,6 +150,10 @@ type Service struct {
 	now func() time.Time
 }
 
+// RepoServerInitConstants 汇聚 repo-server 启动时从环境变量/参数解析出的运行常量：
+// 并发上限与失败快速返回（ParallelismLimit/FailFast）、失败暂停阈值（连续失败次数、暂停分钟数、
+// 返回缓存错误次数）、各来源解包与 tar 流的大小上限、越界符号链接是否放行、CMP 传输排除 glob，
+// 以及隐藏目录、稀疏/内置 git 配置等开关。注意这些值在进程生命周期内保持不变，被各请求读取。
 type RepoServerInitConstants struct {
 	OCIMediaTypes                                []string
 	ParallelismLimit                             int64
@@ -431,6 +475,19 @@ type operationContext struct {
 // the calling function (for example, 'runManifestGen')
 type operationContextSrc = func() (*operationContext, error)
 
+// runRepoOperation 是 repo-server 所有“需要先拿到源码再执行操作”的公共骨架：
+// 1）按源类型（OCI/Helm/Git）解析出具体 revision，并解析多源引用的 refSources；
+// 2）在拉取前先调 cacheFn(firstInvocation=true) 尝试命中缓存（包括“缓存了错误且仍在暂停期”的情况）；
+// 3）记录 pending 指标、申请 parallelismLimitSemaphore 并发槽；
+// 4）OCI 解包 / Helm 解图表 / Git 经 repoLock.Lock 串行或并发复用 checkout，并做越界符号链接检查；
+// 5）Git 在进入锁后再调用 cacheFn(firstInvocation=false) 做二次查缓存（double-check locking），
+//    避免等待锁期间其他请求已完成生成；
+// 6）把 repoRoot、commitSHA、revision、operationContextSrc 交给 operation；ctxSrc 惰性计算
+//    appPath 与 sourceIntegrity/签名校验结果（失败可被上层缓存）。
+// 并发要点：并发槽在 repoLock 之前申请，持有槽期间可能阻塞等待 repo 锁，用于限制整体重负载。
+// [学习思考] 为什么缓存检查要分成“拉取前”和“checkout 后持锁期间”两次？如果去掉第二次检查，
+// 或把并发槽申请挪到 repoLock 之后，分别会出现什么后果（重复渲染、上游排队堆积、还是死锁风险）？
+// 提示：结合 repoLock 的等待队列与 acquireParallelismSlot 的阻塞/快速失败两种模式思考。
 // runRepoOperation downloads either git folder or helm chart and executes specified operation
 // - Returns a value from the cache if present (by calling getCached(...)); if no value is present, the
 // provide operation(...) is called. The specific return type of this function is determined by the
@@ -713,6 +770,18 @@ func (s *Service) checkOutOfBoundsSymlinks(rootPath string, version string, noCa
 	return checker.(func() error)()
 }
 
+// GenerateManifest 是 repo-server 最核心的 gRPC 入口：根据 ManifestRequest 生成应用期望清单。
+// 流程要点：
+// - 多源下的“仅 ref”源（无 path、非 Helm 且带 ref）只解析 revision 供其他源引用，不生成清单；
+// - 构造 cacheFn 包住 getManifestCacheEntry，把缓存结果写回闭包变量 res；
+// - operation 回调里启动 runManifestGen，并用 select 在 responseCh/errCh/tarDoneCh 间等待：
+//   收到 tarDoneCh 表示 CMP 已将仓库压缩包发送完毕，可提前返回以释放 repoLock；
+// - 若 tarConcluded 为真，必须再接收一次 responseCh/errCh，避免漏掉最终结果并避免残留的
+//   缓存响应污染 res；最后把 GlobNoMatchError 映射为 NotFound 状态码。
+// [学习思考] 为什么不能只用 responseCh/errCh 两个通道，而要让 tarDoneCh 成为“第一个唤醒信号”？
+// 注意注释提到“cacheFn 可能已在 res 中写入陈旧缓存响应”，请说明第二次接收为何必需，以及如果
+// 在 tarDone 后直接返回会发生什么（锁、goroutine、返回给 controller 的结果分别怎样）。
+// 提示：结合 runRepoOperation 的 defer 释放 repoLock 与 runManifestGenAsync 的发送顺序思考。
 func (s *Service) GenerateManifest(ctx context.Context, q *apiclient.ManifestRequest) (res *apiclient.ManifestResponse, retErr error) {
 	// The otelgrpc server handler already created the RPC span as the parent; this names
 	// and annotates the manifest-generation work so it shows up in the reconcile trace.
@@ -812,6 +881,19 @@ func (s *Service) GenerateManifest(ctx context.Context, q *apiclient.ManifestReq
 	return res, err
 }
 
+// GenerateManifestWithFiles 是流式 gRPC 入口：客户端（如本地 CLI 或未联网场景）直接把文件流
+// 以 tar 形式传给 repo-server，而不是从 Git/OCI/Helm 拉取。
+// 安全与生命周期要点：
+// - 在临时目录接收并解包，ReceiveManifestFileStream 强制执行 StreamedManifestMaxTarSize 与
+//   StreamedManifestMaxExtractedSize 上限；
+// - 解包后检查越界符号链接（AllowOutOfBoundsSymlinks 可关闭）；
+// - 直接调用 runManifestGen，repoRoot=workDir，revision 使用上传内容的 Checksum 作为缓存键；
+// - defer 中删除 workDir 失败会 panic，避免包含敏感内容的临时目录泄漏在磁盘上。
+// [学习思考] 该入口绕过 runRepoOperation：不检查 manifest 缓存命中、不申请并行度信号量、也不加 repoLock，
+// 这会带来哪些拒绝服务或缓存一致性风险？如果多个客户端上传相同 Checksum 但内容不同，缓存键与信任边界
+// 应如何设计？
+// 提示：对比 GenerateManifest 走的 runRepoOperation 流程，以及 tar 流大小上限、临时目录清理与 manifestKey
+// 中 revision=Checksum 的取值方式。
 func (s *Service) GenerateManifestWithFiles(stream apiclient.RepoServerService_GenerateManifestWithFilesServer) error {
 	workDir, err := files.CreateTempDir("")
 	if err != nil {
@@ -878,6 +960,15 @@ func (s *Service) GenerateManifestWithFiles(stream apiclient.RepoServerService_G
 	return err
 }
 
+// ManifestResponsePromise 与 generateManifestCh 封装一次异步 manifest 生成的三通道协议：
+// - responseCh：成功结果；errCh：失败错误；tarDoneCh：CMP 压缩包发送完成信号（仅 CMP 路径）。
+// 约定：runManifestGenAsync 最终只会发送一个“终态”消息（response 或 err），且发送后由 defer 关闭
+// errCh 与 responseCh；三个通道均为无缓冲，调用方必须按约定接收，否则后台 goroutine 会阻塞。
+// [学习思考] 三个通道都无缓冲，如果调用方在收到 tarDoneCh 后因 ctx 取消而提前 return，
+// runManifestGenAsync 最终向 responseCh/errCh 的发送会怎样？这会造成 goroutine 泄漏还是只在
+// 进程退出时释放？应该如何改造（缓冲通道、ctx select、或在发送端关闭顺序）才能保证生命周期安全？
+// 提示：结合 defer close(ch.errCh); close(ch.responseCh) 与 GenerateManifest/GenerateManifestWithFiles
+// 中 tarConcluded 分支的接收逻辑思考。
 type ManifestResponsePromise struct {
 	responseCh <-chan *apiclient.ManifestResponse
 	tarDoneCh  <-chan bool
@@ -1081,6 +1172,19 @@ func (s *Service) runManifestGenAsync(ctx context.Context, repoRoot, commitSHA, 
 	ch.responseCh <- manifestGenCacheEntry.ManifestResponse
 }
 
+// getManifestCacheEntry 判定本次请求能否直接用缓存返回，返回的 bool 为 true 表示已“处理完毕”
+// （返回值或缓存错误），false 表示需要继续执行生成操作。
+// 状态机覆盖三类情况：
+// 1）正常缓存命中：返回 true + ManifestResponse；
+// 2）缓存的是生成错误（FirstFailureTimestamp>0）：连续失败次数达到阈值后进入“暂停生成”状态，
+//    此时若满足 PauseGenerationOnFailureForMinutes 或 PauseGenerationOnFailureForRequests 的恢复条件，
+//    会删除缓存条目并返回 false 触发一次重新生成；否则返回统一的 “Manifest generation error (cached)”
+//    错误，且仅在 firstInvocation 时递增 NumberOfCachedResponsesReturned 写回缓存；
+// 3）未达到阈值：返回 false，让上层继续尝试生成（保留原错误信息用于累加）。
+// [学习思考] 失败计数的读取-修改-写回并非原子操作，且 fresh 生成与缓存命中可能并发发生：
+// 在“连续失败达到阈值 -> 暂停 -> 恢复重试”的状态转换中，可能出现哪些竞态（计数丢失、提前恢复、
+// 缓存覆盖）？为什么该实现没有使用 singleflight，而是依赖 parallelismLimit + 失败缓存来兜底？
+// 提示：结合 runManifestGenAsync 中先 GetManifests 再 SetManifests 的更新逻辑，以及多副本共享 Redis 的场景。
 // getManifestCacheEntry returns false if the 'generate manifests' operation should be run by runRepoOperation, e.g.:
 // - If the cache result is empty for the requested key
 // - If the cache is not empty, but the cached value is a manifest generation error AND we have not yet met the failure threshold (e.g. res.NumberOfConsecutiveFailures > 0 && res.NumberOfConsecutiveFailures <  s.initConstants.PauseGenerationAfterFailedGenerationAttempts)
@@ -1566,6 +1670,18 @@ func WithOCIPaths(ociPaths utilio.TempPaths) GenerateManifestOpt {
 	}
 }
 
+// GenerateManifests 是真正的“渲染分派器”：根据 GetAppSourceType 探测到的源类型选择渲染器：
+// Helm -> helmTemplate；Kustomize -> kustomize.NewKustomizeApp().Build；Plugin -> CMP sidecar；
+// Directory -> findManifests（含 Jsonnet 求值）。
+// 渲染完成后统一展平 List 对象、跳过 null list、对非 CRD 资源写入 resource tracking（app instance
+// 注解/标签），最后把每个对象序列化为 JSON 字符串放入 ManifestResponse.Manifests。
+// 注意：注释说明 overrides 会作为副作用修改传入的 ApplicationSource；因此上层 runManifestGenAsync
+// 必须用 DeepCopy 的副本计算缓存键，避免被 override 后的 source 改变缓存键。isLocal 用于区分
+// 本地 CLI 渲染与 repo-server 渲染（例如凭据/路径处理差异）。
+// [学习思考] 为什么缓存键必须基于 override 之前的 ApplicationSource 副本？如果 overrides 来自
+// .argocd-source.yaml 或 CLI 参数并且值发生变化，当前设计依赖什么机制让缓存自然失效（提示：
+// revision 变化 vs 键内 source 字段）？在多源场景下，ref source 的文件变化如何影响主源缓存键？
+// 提示：结合 runManifestGenAsync 中 appSourceCopy 与 NewManifestKey 的参数，以及 mergeSourceParameters 的作用。
 // GenerateManifests generates manifests from a path. Overrides are applied as a side effect on the given ApplicationSource.
 func GenerateManifests(ctx context.Context, appPath, repoRoot, revision string, q *apiclient.ManifestRequest, isLocal bool, gitCredsStore git.CredsStore, maxCombinedManifestQuantity resource.Quantity, gitRepoPaths utilio.TempPaths, opts ...GenerateManifestOpt) (_ *apiclient.ManifestResponse, retErr error) {
 	ctx, span := tracer.Start(ctx, "reposerver.GenerateManifests")
@@ -1824,6 +1940,19 @@ func isNullList(obj *unstructured.Unstructured) bool {
 
 var manifestFile = regexp.MustCompile(`^.*\.(yaml|yml|json|jsonnet)$`)
 
+// findManifests 处理 Directory 类型源：先经 getPotentiallyValidManifests 一次性完成目录遍历与
+// 候选文件筛选（校验阶段不加载内容以节省内存），再逐个文件解析为 unstructured 对象：
+// - 扩展名默认仅 yaml/yml/json/jsonnet，可由 DisableExtensionFilter 放开；
+// - 支持 recurse、include/exclude glob，symlink 必须经 ResolveInbound 解析后仍位于 repoRoot 内，
+//   且只接受常规文件（避免指向设备/管道等非 regular 文件）；
+// - 含 +argocd:skip-file-rendering 标记的文件跳过；
+// - 非 .jsonnet 文件累计大小受 maxCombinedManifestQuantity 限制（.jsonnet 不计入，由 Jsonnet VM 管理内存），
+//   超过则返回 ErrExceededMaxCombinedManifestFileSize；
+// - .jsonnet 仅在 enableGenerateManifests 允许时求值，VM 挂载 confinedImporter 限制 import 范围。
+// [学习思考] 先从校验阶段拿到 realFileInfo.Size() 累加，再在第二阶段读取文件内容，这之间存在
+// TOCTOU 窗口；如果仓库中的 symlink 在两次操作之间被替换，会出现什么安全风险？为什么即便如此
+// 仍采用“先遍历筛选、后解析”的两阶段设计？
+// 提示：结合 files.ResolveInbound、symlink 目标 checks、以及大仓内存/CPU 控制目标思考。
 // findManifests looks at all yaml files in a directory and unmarshals them into a list of unstructured objects
 func findManifests(logCtx *log.Entry, appPath string, repoRoot string, env *v1alpha1.Env, directory v1alpha1.ApplicationSourceDirectory, enabledManifestGeneration map[string]bool, maxCombinedManifestQuantity resource.Quantity) ([]*unstructured.Unstructured, error) {
 	// Validate the directory before loading any manifests to save memory.
@@ -2143,6 +2272,15 @@ func makeJsonnetVM(appPath string, repoRoot string, sourceJsonnet v1alpha1.Appli
 	return vm, nil
 }
 
+// confinedImporter 是 Jsonnet 的安全边界：包装 jsonnet.FileImporter，在真正读取文件前先用
+// 仅 stat 的方式按 go-jsonnet 的搜索顺序定位候选文件，再用 files.ResolveInbound 确认真实路径
+// （含符号链接解析）仍在 repoRoot 内且为常规文件，防止 import/importstr 读取仓库外文件
+// （如 /proc/self/environ 或相对路径穿越），也防止直接对 /dev/zero 这类不会结束的虚拟文件执行
+// os.ReadFile 导致 repo-server 内存耗尽。validate 通过后才委托 FileImporter 真正读取。
+// [学习思考] 该防护采用“先 validate/stat，再 Import 读取”的两步流程：如果攻击者在两步之间
+// 把仓库内的普通文件替换为指向 /etc/passwd 的符号链接，是否能绕过？应该怎样消除这一 TOCTOU
+// （如打开文件描述符后校验 / 在受控目录内解析）？
+// 提示：对比 os.Lstat/os.Stat、ResolveInbound 的符号链接解析语义与 openat/O_NOFOLLOW 等机制。
 // confinedImporter wraps a jsonnet.FileImporter and rejects any import whose
 // resolved path (after symlink resolution) falls outside repoRoot, or that
 // isn't a regular file, preventing import/importstr from reading files
@@ -2260,6 +2398,20 @@ func getPluginParamEnvs(envVars []string, plugin *v1alpha1.ApplicationSourcePlug
 	return env, nil
 }
 
+// runConfigManagementPluginSidecars 负责与 CMP（Config Management Plugin）sidecar 协作：
+// 1）由 getPluginEnvs 计算插件环境变量（含 plugin 参数 envsubst）；
+// 2）discovery.DetectConfigManagementPlugin 经本机 socket/注解发现匹配的 sidecar 连接；
+// 3）若开启 CMPUseManifestGeneratePaths，会依据 manifest-generate-paths 注解把传输根目录收敛到
+//    公共祖先 rootPath，减少发送给 sidecar 的内容；
+// 4）调用 CheckPluginConfiguration，按 ProvideGitCreds 决定是否把 Git 凭据环境变量透传给插件；
+// 5）generateManifestsCMP 通过 gRPC 流发送 tar 包（禁用自动重试），侧车返回的清单再经 kube.SplitYAML
+//    转为 unstructured 对象。
+// 注意：tarDoneCh 会在 SendRepoStream 打包发送完成时触发，用于提前释放 repoLock，但侧车执行结果仍要等流关闭。
+// [学习思考] CMP 会把仓库（或裁剪后的公共根目录）打包发给另一个容器执行任意命令，请评估其安全边界：
+// 1）按 manifest-generate-paths 裁剪传输根目录时，若注解配置错误导致漏传文件会怎样？
+// 2）ProvideGitCreds 把凭据交给插件进程的风险与最小权限替代方案是什么？
+// 3）为什么 grpc_retry 被显式 Disable，发送与关闭流阶段的失败重试应如何设计才幂等？
+// 提示：结合 cmp.SendRepoStream 的 tar 生成、tarDoneCh 的语义，以及插件命令本身由谁编写与控制。
 func runConfigManagementPluginSidecars(ctx context.Context, appPath, repoPath, pluginName string, envVars *v1alpha1.Env, q *apiclient.ManifestRequest, creds git.Creds, tarDoneCh chan<- bool, tarExcludedGlobs []string, useManifestGeneratePaths bool) ([]*unstructured.Unstructured, error) {
 	ctx, span := tracer.Start(ctx, "repository.runConfigManagementPluginSidecars")
 	defer span.End()
@@ -3020,6 +3172,19 @@ func fetch(ctx context.Context, gitClient git.Client, targetRevisions []string, 
 	return nil
 }
 
+// checkoutRevision 在已加 repoLock 的 Git 工作区内完成“初始化 -> 稀疏状态同步 -> fetch -> checkout”：
+// - depth==0 时确保仓库非 shallow；revision 已存在则跳过 fetch；
+// - 每次都会双向同步 sparse-checkout 状态：配置 sparsePaths 或显式 DisableSparseCheckout，
+//   避免复用工作区残留的稀疏状态导致“截断树”被静默用于生成（配合 auto-sync+prune 会误删资源）；
+// - fetch 策略按稀疏/浅克隆区分：稀疏模式使用 partial clone（--filter=blob:none），失败时回退默认
+//   refspec（兼容不允许按 SHA fetch 的服务端）；非稀疏无 depth 时也先按默认 refspec fetch，避免显式
+//   revision fetch 造成仓库膨胀（#8845）；
+// - 稀疏模式 checkout 前批量预取 blobs，避免逐个 lazy-fetch 导致超时；cleanState 由 repoLock 决定。
+// 不变量：同一工作区不能同时被不同 revision 或非并发模式共享，因此锁/清理语义依赖 lock.go。
+// 设计要点：如果 sparse-checkout 状态没有在非稀疏分支被显式禁用，而工作区刚被上一请求配置过
+// sparsePaths，checkout 只会更新稀疏规则匹配的路径，残留的截断树会被静默用于生成清单；
+// 配合 auto-sync + prune 会误删集群中的真实资源，因此该分支选择“失败关闭”（返回错误而非放行）。
+// 提示：结合 git checkout 的稀疏索引更新语义，以及 repoLock 复用工作区时的清理条件理解。
 func checkoutRevision(ctx context.Context, gitClient git.Client, revision string, submoduleEnabled bool, depth int64, sparsePaths []string, cleanState bool) error {
 	err := gitClient.Init()
 	if err != nil {

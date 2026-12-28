@@ -1,5 +1,25 @@
 package cache
 
+// 【文件导读】
+// 1）架构定位：本文件属于 Argo CD 3.8.0 学习阶段 3A（RepoServer 清单与 Revision 缓存层），服务主链路 A：
+// 在 reposerver 与底层通用缓存（util/cache 封装的 Redis 或进程内存）之间提供按业务语义划分的键规则、
+// TTL 策略与完整性校验，覆盖 manifest 生成结果、app details、revision 元数据、Helm/OCI 索引、git refs、
+// 仓库文件/目录列表以及 trailer 提交查询等缓存。
+// 2）核心结构/入口速览：
+//   - Cache：缓存门面，持有底层 cache 与三类过期/锁超时配置；
+//   - CachedManifestResponse：带内容哈希与连续失败计数的清单缓存条目；
+//   - manifestKey / NewManifestKey / manifestKey.String：清单缓存键的全部维度与拼接规则；
+//   - GetManifests / SetManifests / DeleteManifests / SetNewRevisionManifests：清单缓存读写、失效与复用；
+//   - GetAppDetails/SetAppDetails、GetRevisionMetadata/SetRevisionMetadata、GetRevisionChartDetails、
+//     GetOCIMetadata、GetHelmIndex/SetHelmIndex、GetOCITags/SetOCITags、GetGitFiles/GetGitDirectories 等；
+//   - GetOrLockGitReferences / TryLockGitRefCache / UnlockGitReferences：git refs 的分布式单飞锁；
+//   - ResolvedRevisions、appSourceKey、clusterRuntimeInfoKey 等辅助键构造。
+// 3）上下游关系：上游为 reposerver/repository 的清单生成与 app details 服务、util/webhook 的缓存刷新等；
+// 下游委托 cacheutil.Cache.GetItem/SetItem/RenameItem 完成序列化存取。键前缀（mfst|、appdetails|、
+// revisionmetadata|、helm-index|、oci-tags|、git-refs| 等）是跨版本兼容与命中隔离的关键契约。
+// 4）阅读建议：从 Cache 结构体开始，再看 CachedManifestResponse 与 manifestKey.String，
+// 最后顺着 GetManifests/SetManifests 理解校验与失效，并对照 appDetailsCacheKey、git refs 锁机制。
+
 import (
 	"encoding/base64"
 	"encoding/json"
@@ -29,6 +49,11 @@ var (
 	ErrCacheKeyLocked = cacheutil.ErrCacheKeyLocked
 )
 
+// Cache 是 RepoServer 缓存层的统一门面：内嵌 cacheutil.Cache 作为存储后端（Redis 或内存），
+// 并持有三类时间配置：repoCacheExpiration（清单/元数据/文件列表等长缓存，默认 24h）、
+// revisionCacheExpiration（git refs、Helm 索引、OCI tags 等短缓存，默认 3m）、
+// revisionCacheLockTimeout（防重复请求的锁 TTL，默认 10s，为 0 表示关闭锁机制）。
+// 本身不持锁；并发安全与跨实例互斥依赖底层缓存实现及键设计，跨键一致性由键中的 revision/SHA 保证。
 type Cache struct {
 	cache                    *cacheutil.Cache
 	repoCacheExpiration      time.Duration
@@ -49,6 +74,10 @@ type ClusterRuntimeInfo interface {
 	GetKubeVersion() string
 }
 
+// CachedManifestResponse 是 manifest 生成结果的缓存包装：即使生成失败也会缓存错误上下文，
+// 用 MostRecentError / FirstFailureTimestamp / NumberOfConsecutiveFailures 支撑失败退避与观测。
+// 不变量：CacheEntryHash 为除自身外全部字段 JSON 的 FNV-64a（base64 URL 编码），用于探测存储层数据损坏或结构变更；
+// 新增字段必须同步更新 shallowCopy()，否则写入与校验哈希会丢失该字段。该哈希仅做损坏检测，不提供防篡改安全性。
 // CachedManifestResponse represents a cached result of a previous manifest generation operation, including the caching
 // of a manifest generation error, plus additional information on previous failures
 type CachedManifestResponse struct {
@@ -107,6 +136,11 @@ func refTargetForCacheKeyFromRefTarget(refTarget *appv1.RefTarget) refTargetForC
 
 type refTargetRevisionMappingForCacheKey map[string]refTargetForCacheKey
 
+// getRefTargetRevisionMappingForCacheKey 把被引用源的 TargetRevision 替换为已解析 SHA 后序列化进缓存键。
+// 必须先在副本上改写而不能原地修改：映射中的指针与调用方请求共享，原地改写会让后续引用源解析
+//（例如不传已解析 revision 的 GetAppDetails）读到空值或已解析值，而非用户配置的 revision。
+// [学习思考] 为什么缓存键要写入解析后的 SHA 而不是用户配置的分支名/标签？若原地改写指针，会在同一请求链路上引发什么隐蔽 bug？
+// 提示：分支推进后的缓存失效正确性，以及共享指针导致的别名污染与重复解析不一致。
 func getRefTargetRevisionMappingForCacheKey(refTargetRevisionMapping appv1.RefTargetRevisionMapping, refSourceCommitSHAs ResolvedRevisions) refTargetRevisionMappingForCacheKey {
 	res := make(refTargetRevisionMappingForCacheKey)
 
@@ -140,6 +174,9 @@ type appSourceKeyStruct struct {
 	ResolvedRevisions ResolvedRevisions                   `json:"resolvedRevisions,omitempty"`
 }
 
+// appSourceKeyJSON 生成决定 ApplicationSource 缓存隔离的序列化指纹：先深拷贝再处理，
+// 非 Helm 源会清空 RepoURL 与 TargetRevision（已由 commitSHA 取代，避免同内容不同分支产生重复条目），
+// 同时并入 ref sources 的解析 SHA 与 ResolvedRevisions，使被引用源更新后主源键随之变化。
 func appSourceKeyJSON(appSrc *appv1.ApplicationSource, srcRefs appv1.RefTargetRevisionMapping, refSourceCommitSHAs ResolvedRevisions) string {
 	appSrc = appSrc.DeepCopy()
 	if !appSrc.IsHelm() {
@@ -304,6 +341,12 @@ func (c *Cache) GetGitReferences(repo string, references *[]*plumbing.Reference)
 
 // GetOrLockGitReferences retrieves the git references if they exist, otherwise creates a lock and returns so the caller can populate the cache
 // Returns isLockOwner, localLockId, error
+// GetOrLockGitReferences 实现 git refs 的分布式"单飞"：先读取已有值或锁状态，未命中则尝试用 SetItem+DisableOverwrite
+// 抢占带 TTL 的锁，抢到锁或发现已有引用数据的进程立即返回；其余进程在 revisionCacheLockTimeout 内每秒轮询，
+// 超时后返回自身 lockId 当作 owner 继续执行（revisionCacheLockTimeout 为 0 时跳过等待直接视为 owner，即关闭锁）。
+// 返回值 foundLockId 由调用方与自身 lockId 比较以判断是否负责回源填充缓存。
+// [学习思考] 为什么抢占锁依赖单次 SET NX（DisableOverwrite）而不是 Get 再 Set？超时后返回自身 lockId 是否可能出现双 owner 并发写入？
+// UnlockGitReferences 中校验 lockId 在竞态里起什么保护作用？提示：最后写入者问题、锁 TTL 过期与重复请求的吞吐取舍。
 func (c *Cache) GetOrLockGitReferences(repo string, lockId string, references *[]*plumbing.Reference) (string, error) {
 	// Value matches the ttl on the lock in TryLockGitRefCache
 	waitUntil := time.Now().Add(c.revisionCacheLockTimeout)
@@ -343,6 +386,11 @@ func (c *Cache) UnlockGitReferences(repo string, lockId string) error {
 	return err
 }
 
+// manifestKey 汇总构造清单缓存键的全部维度：应用标识（trackingKey/appName）、目标 revision、namespace、
+// ApplicationSource 与 ref sources 解析结果、集群运行时信息（Kube 版本 + 排序后的 API 版本集合）、
+// InstallationID、SourceIntegrity 以及仓库稀疏路径 SparsePaths。任一维度变化都会产生不同键，
+// 实现同一 revision 下多应用、多集群、多 source、多稀疏视图之间的缓存隔离。
+// 注意：NewManifestKey 不包含 SparsePaths 参数，调用方在需要时需显式赋值。
 // manifestKey carries all fields required to build a manifests cache key.
 type manifestKey struct {
 	Revision       string
@@ -394,6 +442,11 @@ func NewManifestKey(
 	}
 }
 
+// String 拼接最终缓存键：
+// mfst|<trackingKey>|<appName>|<revision>|<namespace>|<appSourceKey+clusterRuntimeInfoKey>|<sourceIntegrity> [|<installationID>] [|sparse:<hash>]。
+// 可选段仅在非空时追加，以保持升级前及混合版本部署中旧键形状仍可命中（滚动升级期间的缓存兼容）。
+// [学习思考] 为什么 InstallationID 与 sparse 路径用可选后缀而不是固定位置字段？若未来新增"渲染参数"维度，
+// 怎样设计键演进才能既避免误命中旧条目、又不造成全量缓存失效？提示：键前缀/后缀兼容、旧条目自然 TTL 淘汰与重命名复用。
 func (d manifestKey) String() string {
 	trackingKey := trackingKey(d.AppLabelKey, d.TrackingMethod)
 	key := fmt.Sprintf("mfst|%s|%s|%s|%s|%d|%s", trackingKey, d.AppName, d.Revision, d.Namespace, appSourceKey(d.AppSource, d.RefSources, d.RefSourceCommitSHAs)+clusterRuntimeInfoKey(d.ClusterInfo), d.SourceIntegrity.CacheKey())
@@ -418,6 +471,13 @@ func (c *Cache) SetNewRevisionManifests(oldKey, newKey manifestKey) error {
 	return c.cache.RenameItem(oldKey.String(), newKey.String(), c.repoCacheExpiration)
 }
 
+// GetManifests 读取清单缓存并做完整性校验：重新计算条目哈希，若与 CacheEntryHash 不符，或 ManifestResponse 与
+// MostRecentError 同时为空（条目为空/结构过期），则删除该键并返回 ErrCacheMiss，让调用方回源重新生成。
+// 命中时清空 CacheEntryHash（不回传内部校验值），并把 ManifestResponse.Revision 改写为本次查询 revision
+//（条目可能通过 SetNewRevisionManifests 从旧 revision 重命名复用）。
+// [学习思考] 这里用非密码学哈希 FNV-64a 且校验失败即删键：如果缓存后端可被不可信方写入，它能构成安全边界吗？
+// 请区分"数据损坏检测"与"防篡改/防投毒"，并思考 RenameItem 复用条目前提下 revision 改写的风险。
+// 提示：信任边界在缓存后端内部，哈希只防意外损坏；安全依赖 Redis 鉴权与网络隔离。
 func (c *Cache) GetManifests(manifestKey manifestKey, res *CachedManifestResponse) error {
 	logCtx := log.WithField("cacheKey", manifestKey.String())
 	err := c.cache.GetItem(manifestKey.String(), res)
@@ -455,6 +515,8 @@ func (c *Cache) GetManifests(manifestKey manifestKey, res *CachedManifestRespons
 	return nil
 }
 
+// SetManifests 写入清单缓存：先对入参做浅拷贝再填充 CacheEntryHash，避免污染调用方对象；
+// res 为 nil 时语义变为删除该键（显式失效）。过期时间使用 repoCacheExpiration。
 func (c *Cache) SetManifests(manifestKey manifestKey, res *CachedManifestResponse) error {
 	// Generate and apply the cache entry hash, before writing
 	if res != nil {
@@ -482,6 +544,11 @@ func (c *Cache) DeleteManifests(manifestKey manifestKey) error {
 		&cacheutil.CacheActionOpts{Delete: true})
 }
 
+// appDetailsCacheKey 构造 app details 缓存键：revision + appSourceKey + trackingMethod[ + sparse 后缀]，
+// trackingMethod 为空时归一到 TrackingMethodLabel。该键不包含集群信息与应用标识，
+// 因为 app details 只取决于仓库内容与 source/引用源解析方式，不随目标集群或应用名变化。
+// [学习思考] 对比 manifestKey 与 appDetailsCacheKey 的维度差异（后者缺 cluster/namespace/appName/sourceIntegrity），
+// 这些维度分别对应哪些渲染依赖与隔离需求？若 app details 也依赖集群 API 版本会发生什么？提示：Helm 能力探测与 CRD/API 版本相关渲染。
 func appDetailsCacheKey(revision string, appSrc *appv1.ApplicationSource, srcRefs appv1.RefTargetRevisionMapping, trackingMethod appv1.TrackingMethod, refSourceCommitSHAs ResolvedRevisions, sparsePaths []string) string {
 	if trackingMethod == "" {
 		trackingMethod = appv1.TrackingMethodLabel
@@ -511,6 +578,8 @@ func revisionMetadataKey(repoURL, revision string) string {
 	return fmt.Sprintf("revisionmetadata|%s|%s", repoURL, revision)
 }
 
+// GetRevisionMetadata / SetRevisionMetadata 以 repoURL + revision 为键缓存 commit 元数据（作者、时间、消息等）。
+// revision 为不可变 commit SHA，因此条目内容不会过期失效，可安全长期复用；repoURL 需由调用方先归一化。
 func (c *Cache) GetRevisionMetadata(repoURL, revision string) (*appv1.RevisionMetadata, error) {
 	item := &appv1.RevisionMetadata{}
 	return item, c.cache.GetItem(revisionMetadataKey(repoURL, revision), item)
